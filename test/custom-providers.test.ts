@@ -6,6 +6,9 @@ import type { AuthEvent, AuthInteraction, AuthPrompt } from "@earendil-works/pi-
 import { channelCatalog } from "../src/channels/index.ts";
 import { createBotModels, openAuth } from "../src/auth/index.ts";
 import { loginCommand } from "../src/commands/builtin.ts";
+import { customProvider } from "../src/auth/custom-providers.ts";
+import { Type } from "typebox";
+import { normalizeContext } from "@earendil-works/pi-ai";
 import type { CustomProviderConfig } from "../src/auth/custom-providers.ts";
 import { ManifestError, parseManifest } from "../src/manifest.ts";
 
@@ -197,4 +200,47 @@ describe("custom provider login", () => {
 		expect(message).not.toContain("sk-ir-secret");
 		expect(await auth.status()).toEqual([]);
 	});
+});
+
+describe("OpenGateway object-root schemas", () => {
+	for (const method of ["stream", "streamSimple"] as const) {
+		for (const id of ["opengateway", "other-router"]) {
+			test(`${id} ${method} preserves constraints and only normalizes OpenGateway object unions`, async () => {
+				const parameters = Type.Union([
+					Type.Object({ op: Type.Literal("describe") }, { additionalProperties: false }),
+					Type.Object({ op: Type.Literal("cancel"), workId: Type.String() }, { additionalProperties: false }),
+				]);
+				const mixed = Type.Union([Type.Object({}), Type.String()]);
+				const nested = Type.Object({ value: Type.Union([Type.String(), Type.Number()]) });
+				const oneOf = { oneOf: [{ type: "object", properties: { a: { type: "string" } } }, { type: "object", properties: { b: { type: "number" } } }] };
+				const context = normalizeContext({ messages: [
+					{ role: "system", content: "", timestamp: 0, toolsAdded: [
+						{ name: "work_plan", description: "synthetic plan", parameters },
+						{ name: "mixed", description: "mixed union", parameters: mixed },
+						{ name: "nested", description: "nested union", parameters: nested },
+						{ name: "one_of", description: "object union", parameters: oneOf },
+					] },
+					{ role: "user", content: "describe", timestamp: 1 },
+				] });
+				const original = JSON.stringify(context);
+				const provider = customProvider({ ...axwith, id });
+				const model = provider.getModels()[0];
+				if (!model) throw new Error("Missing synthetic model");
+				const http = fakeFetch(() => sse([{ choices: [{ index: 0, delta: { content: "OK" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }]));
+				try {
+					const result = await provider[method](model, context, { apiKey: "synthetic-test-key" }).result();
+					expect(result.stopReason).toBe("stop");
+				} finally { http.restore(); }
+				const request = http.calls[0];
+				if (!request) throw new Error("No synthetic request captured");
+				const wire = JSON.parse(String(request.init.body)).tools;
+				expect(wire).toHaveLength(4);
+				expect(wire[0].function.parameters).toEqual(id === "opengateway" ? { ...JSON.parse(JSON.stringify(parameters)), type: "object" } : JSON.parse(JSON.stringify(parameters)));
+				expect(wire[1].function.parameters).toEqual(JSON.parse(JSON.stringify(mixed)));
+				expect(wire[2].function.parameters).toEqual(JSON.parse(JSON.stringify(nested)));
+				expect(wire[3].function.parameters).toEqual(id === "opengateway" ? { ...oneOf, type: "object" } : oneOf);
+				expect(JSON.stringify(context)).toBe(original);
+			});
+		}
+	}
 });
