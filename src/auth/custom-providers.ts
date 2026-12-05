@@ -1,4 +1,4 @@
-import { createProvider, envApiKeyAuth, type AuthInteraction, type Model, type OpenAICompletionsCompat, type Provider } from "@earendil-works/pi-ai";
+import { createProvider, envApiKeyAuth, type AuthInteraction, type Model, type OpenAICompletionsCompat, type Provider, type TranscriptContext } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { redactApiKey } from "./alibaba-token-plan.ts";
@@ -96,9 +96,23 @@ export function customModel(config: CustomProviderConfig, model: CustomModelConf
 	};
 }
 
+/** Preserve object-union constraints while satisfying OpenGateway's required root type. */
+function openGatewayContext(context: TranscriptContext): TranscriptContext {
+	return { ...context, messages: context.messages.map(message => {
+		if (message.role !== "system" || !message.toolsAdded) return message;
+		return { ...message, toolsAdded: message.toolsAdded.map(tool => {
+			const schema = tool.parameters;
+			const branches = "anyOf" in schema ? schema.anyOf : "oneOf" in schema ? schema.oneOf : undefined;
+			if ("type" in schema || !Array.isArray(branches) || branches.length === 0 ||
+				!branches.every((branch: unknown) => typeof branch === "object" && branch !== null && "type" in branch && branch.type === "object")) return tool;
+			return { ...tool, parameters: { ...schema, type: "object" } };
+		}) };
+	}) };
+}
+
 /** The pi-ai provider: a stored credential wins, else the environment variable. */
 export function customProvider(config: CustomProviderConfig): Provider {
-	return createProvider({
+	const provider = createProvider({
 		id: config.id,
 		name: customProviderName(config),
 		baseUrl: baseUrlOf(config),
@@ -107,6 +121,12 @@ export function customProvider(config: CustomProviderConfig): Provider {
 		models: config.models.map((model) => customModel(config, model)),
 		api: openAICompletionsApi(),
 	}) as Provider;
+	if (config.id !== "opengateway") return provider;
+	return {
+		...provider,
+		stream: (model, context, options) => provider.stream(model, openGatewayContext(context), options),
+		streamSimple: (model, context, options) => provider.streamSimple(model, openGatewayContext(context), options),
+	};
 }
 
 /** The `/login` row: stored under the provider id, which is also the model provider. */
