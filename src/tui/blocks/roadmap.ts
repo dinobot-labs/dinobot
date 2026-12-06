@@ -9,7 +9,7 @@ import { toolSummary } from "./tools.ts";
  * mattered. Marks reuse the todo vocabulary (Grok's step list), so a turn reads as the same kind of checklist as the
  * plan. A turn still working leaves no line at all — the view is what each turn came to, not a live log.
  */
-export type RoadmapRenderer = (tools: readonly ToolBlock[], width: number, ctx: RenderContext) => string[];
+export type RoadmapRenderer = (tools: readonly ToolBlock[], closed: boolean, width: number, ctx: RenderContext) => string[];
 
 /** The track shows this many marks before it collapses to head, ellipsis and tail. */
 const MAX_MARKS = 12;
@@ -55,12 +55,17 @@ function runLine(tools: readonly ToolBlock[], width: number): string {
 	return visibleWidth(line) <= width ? line : truncateToWidth(line, Math.max(0, width), glyph.ellipsis);
 }
 
-/** Every call of the turn has settled; a running or pending one keeps the track out of the transcript. */
-const turnSettled = (tools: readonly ToolBlock[]): boolean =>
-	tools.every((block) => block.status === "done" || block.status === "error" || block.status === "cancelled");
+/** A call that reached a terminal state. */
+const terminal = (block: ToolBlock): boolean => block.status === "done" || block.status === "error" || block.status === "cancelled";
 
-/** The roadmap slot of one finished turn: its single track line. An unfinished turn renders nothing at all. */
-export function renderRoadmap(tools: readonly ToolBlock[], width: number, _ctx: RenderContext): string[] {
-	if (tools.length === 0 || !turnSettled(tools)) return [];
+/**
+ * The roadmap slot of one turn: its single track line once the turn is finished, or nothing at all while it still
+ * has work. A turn the user already moved past (`closed`) counts as finished even when a call never ran — `pending`
+ * leftovers from an interrupted call cannot start in it again, so they must not swallow the whole turn.
+ */
+export function renderRoadmap(tools: readonly ToolBlock[], closed: boolean, width: number, _ctx: RenderContext): string[] {
+	if (tools.length === 0) return [];
+	if (tools.some((block) => block.status === "running")) return [];
+	if (!closed && !tools.every(terminal)) return [];
 	return [runLine(tools, width)];
 }

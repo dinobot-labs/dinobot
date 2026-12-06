@@ -147,6 +147,21 @@ test("a user prompt starts a new roadmap track", () => {
 	expect(text).toContain("src/b.ts");
 });
 
+test("a turn the user moved past still leaves a track when a call never ran", () => {
+	const state = new ChatState();
+	// 중단된 호출(steer): 실행되지 못한 pending 호출이 남아도 사용자가 다음 턴으로 넘어갔으면 그 턴은 끝난 것이다.
+	const skipped = tool("pending", "bash", { command: "echo skipped" });
+	const ran = tool("done", "bash", { command: "echo ran" });
+	state.data.blocks.push(skipped, ran, { kind: "user", id: `u${++ids}`, version: 1, text: "다음", at: 0 });
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	expect(plain(transcript)).toContain("1/2");
+	// 실행 중인 호출이 남은 턴(닫혔더라도)은 여전히 그리지 않는다.
+	state.data.blocks.push(tool("running", "bash", { command: "sleep 5" }), { kind: "user", id: `u${++ids}`, version: 1, text: "그 다음", at: 0 });
+	const after = plain(transcript);
+	expect(after.match(/1\/2/g) ?? []).toHaveLength(1);
+});
+
 test("a call that finishes updates the roadmap track even when its own row is hidden", () => {
 	const state = new ChatState();
 	const first = tool("running", "bash", { command: "echo one" });
@@ -200,7 +215,7 @@ function app(preferences: TuiPreferencesStore) {
 	return { chat, terminal };
 }
 
-test("the footer swaps Ctrl+O's hint for the next progress mode outside the standard list", () => {
+test("the footer swaps Ctrl+O's hint for the progress mode on screen", () => {
 	const terminal = new InputTerminal(120, 40);
 	const chat = new ChatApp(client, manifest, "main", undefined, undefined, 10000, terminal, { preferences: { load: () => ({ toolsExpanded: false }), save() {} } });
 	chat.start();
@@ -210,12 +225,13 @@ test("the footer swaps Ctrl+O's hint for the next progress mode outside the stan
 		chat.chat.apply({ type: "run_start", inputs: [] });
 		// The bar keeps six hints in every progress mode: Ctrl+O's fold has no listing to flip while
 		// calls are summarized, so the always-on Ctrl+G hint stands in for it inside 120 columns.
-		expect(footer()).toContain("Ctrl+g:Running tools");
+		// The hint names the mode on screen now, not the one Ctrl+G switches to next.
+		expect(footer()).toContain("Ctrl+g:All tools");
 		expect(footer()).not.toContain("Ctrl+o");
 		chat.screen.setToolsProgress("running");
-		expect(footer()).toContain("Ctrl+g:Roadmap");
+		expect(footer()).toContain("Ctrl+g:Running tools");
 		chat.screen.setToolsProgress("roadmap");
-		expect(footer()).toContain("Ctrl+g:All tools");
+		expect(footer()).toContain("Ctrl+g:Roadmap");
 	} finally {
 		chat.screen.stop();
 	}

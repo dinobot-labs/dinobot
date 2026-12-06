@@ -163,7 +163,7 @@ export class Transcript implements Component, Focusable {
 	/** The Ctrl+G progress view: how tool work is shown, independent of the Ctrl+O fold. */
 	private progress: ToolProgressMode = "standard";
 	/** Roadmap tracks, one per turn: every tool id maps to its turn's run, headed by the first tool. */
-	private readonly roadmapRuns = new Map<string, { head: string; members: ToolBlock[] }>();
+	private readonly roadmapRuns = new Map<string, { head: string; members: ToolBlock[]; closed: boolean }>();
 	private todosVersionSeen = -1;
 	private selection: { row: number; slot: number } | undefined;
 	private topCorner = false;
@@ -287,18 +287,18 @@ export class Transcript implements Component, Focusable {
 	private rebuildRoadmapRuns(): void {
 		this.roadmapRuns.clear();
 		let members: ToolBlock[] = [];
-		const flush = (): void => {
+		const flush = (closed: boolean): void => {
 			if (members.length) {
-				const record = { head: (members[0] as ToolBlock).id, members };
+				const record = { head: (members[0] as ToolBlock).id, members, closed };
 				for (const member of members) this.roadmapRuns.set(member.id, record);
 			}
 			members = [];
 		};
 		for (const block of this.state.data.blocks) {
 			if (block.kind === "tool") members.push(block);
-			else if (block.kind === "user") flush();
+			else if (block.kind === "user") flush(true);
 		}
-		flush();
+		flush(false);
 	}
 
 	private sync(): void {
@@ -462,7 +462,7 @@ export class Transcript implements Component, Focusable {
 				if (block.kind === "tool") {
 					const run = this.roadmapRuns.get(block.id);
 					if (run === undefined || run.head !== block.id) continue;
-					const lines = this.renderers.roadmap(run.members, area, { ...base, expanded: false, selected: selectedSlot === slots.length });
+					const lines = this.renderers.roadmap(run.members, run.closed, area, { ...base, expanded: false, selected: selectedSlot === slots.length });
 					if (lines.length === 0) continue;
 					emit({ key: `roadmap:${block.id}`, block: index, foldable: false, expanded: false }, lines);
 					animated ||= run.members.some(isAnimated);
@@ -1410,10 +1410,10 @@ export class Screen {
 		const transcript = this.takeover?.transcript ?? this.transcript;
 		const thinking: FooterHint = ["Ctrl+e", this.viewState.thinking ? "collapse thinking" : "expand thinking"];
 		const shortcuts: FooterHint = ["Ctrl+x", "shortcuts"];
-		// The progress hint names what Ctrl+G lands on next; it always shows (the input bar's own footer),
-		// and in the transcript modes it stands in for Ctrl+O's fold, which has nothing to fold while
-		// calls are hidden or summarized.
-		const progress: FooterHint = ["Ctrl+g", this.progressMode === "standard" ? "Running tools" : this.progressMode === "running" ? "Roadmap" : "All tools"];
+		// The progress hint names the mode that is on screen now, so the bar never claims a view the transcript is
+		// not showing; it always shows (the input bar's own footer), standing in for Ctrl+O's fold, which has
+		// nothing to fold while calls are hidden or summarized.
+		const progress: FooterHint = ["Ctrl+g", this.progressMode === "standard" ? "All tools" : this.progressMode === "running" ? "Running tools" : "Roadmap"];
 		// In the standard list Ctrl+O and Ctrl+G are both on offer; keeping the bar's hint count at six
 		// keeps the whole row inside 120 columns (a seventh hint would be dropped by renderFooter).
 		const toolHints: FooterHint[] = [progress];
