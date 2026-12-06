@@ -14,3 +14,6 @@ sessions/
 exports/
 coverage/
 *.log
+.*.bun-build
+bin-staging/*.bin
+bin-staging/*.node

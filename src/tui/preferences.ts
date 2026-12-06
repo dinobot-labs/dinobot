@@ -2,10 +2,12 @@ import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { type IconSetName, isIconSetName, isThemeName, type ThemeName } from "./theme.ts";
+import { isToolProgressMode, type ToolProgressMode } from "./view.ts";
 
 /** `icons` is absent until the user picks a set; absent means `auto` (see `chooseIconSet`). `theme` is absent until
- * the user picks a dinosaur theme with /theme; absent means the T-rex (see `chooseTheme`). */
-export type TuiPreferences = { readonly toolsExpanded: boolean; readonly icons?: IconSetName; readonly theme?: ThemeName };
+ * the user picks a dinosaur theme with /theme; absent means the T-rex (see `chooseTheme`). `toolsProgress` is absent
+ * while the Ctrl+G cycle sits at `standard`, so older files and older binaries stay mutually readable. */
+export type TuiPreferences = { readonly toolsExpanded: boolean; readonly toolsProgress?: ToolProgressMode; readonly icons?: IconSetName; readonly theme?: ThemeName };
 export type TuiPreferencesStore = { load(): TuiPreferences; save(preferences: TuiPreferences): void };
 
 /** Per-user display preferences, independent of conversation, manifest and daemon. */
@@ -22,9 +24,10 @@ export class FileTuiPreferences implements TuiPreferencesStore {
 			const value: unknown = JSON.parse(readFileSync(this.path, "utf8"));
 			if (value !== null && typeof value === "object") {
 				const toolsExpanded = "toolsExpanded" in value && typeof value.toolsExpanded === "boolean" ? value.toolsExpanded : false;
+				const toolsProgress = isToolProgressMode((value as { toolsProgress?: unknown }).toolsProgress) && (value as { toolsProgress?: unknown }).toolsProgress !== "standard" ? (value as { toolsProgress: ToolProgressMode }).toolsProgress : undefined;
 				const icons = "icons" in value && isIconSetName(value.icons) ? value.icons : undefined;
 				const theme = "theme" in value && isThemeName(value.theme) ? value.theme : undefined;
-				return { toolsExpanded, ...(icons === undefined ? {} : { icons }), ...(theme === undefined ? {} : { theme }) };
+				return { toolsExpanded, ...(toolsProgress === undefined ? {} : { toolsProgress }), ...(icons === undefined ? {} : { icons }), ...(theme === undefined ? {} : { theme }) };
 			}
 		} catch {
 			// Missing, unreadable or malformed preferences must never prevent opening the TUI.
@@ -37,7 +40,7 @@ export class FileTuiPreferences implements TuiPreferencesStore {
 		mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
 		const temporary = `${this.path}.${process.pid}.${crypto.randomUUID()}.tmp`;
 		try {
-			writeFileSync(temporary, `${JSON.stringify({ version: 1, toolsExpanded: preferences.toolsExpanded, ...(preferences.icons === undefined ? {} : { icons: preferences.icons }), ...(preferences.theme === undefined ? {} : { theme: preferences.theme }) }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+			writeFileSync(temporary, `${JSON.stringify({ version: 1, toolsExpanded: preferences.toolsExpanded, ...(preferences.toolsProgress === undefined || preferences.toolsProgress === "standard" ? {} : { toolsProgress: preferences.toolsProgress }), ...(preferences.icons === undefined ? {} : { icons: preferences.icons }), ...(preferences.theme === undefined ? {} : { theme: preferences.theme }) }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
 			renameSync(temporary, this.path);
 		} finally {
 			try {

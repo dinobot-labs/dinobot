@@ -593,6 +593,7 @@ export const SHORTCUT_SECTIONS: readonly ShortcutSection[] = [
 			["Expand entry", "→"],
 			["Collapse entry", "←"],
 			["Expand / compact tools (saved)", "Ctrl+o"],
+			["Tool progress: running-only / roadmap (saved)", "Ctrl+g"],
 			["Expand / collapse all thinking", "Ctrl+e"],
 			["Open subagent", "Enter"],
 			["Back to prompt", "Space / Esc"],

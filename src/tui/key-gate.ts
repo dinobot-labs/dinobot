@@ -1,13 +1,15 @@
 import { isKeyRelease, isKeyRepeat, matchesKey } from "@earendil-works/pi-tui";
 
-/** Keys whose action is an involution on screen state (view toggles and the todo pane). */
-export const TOGGLE_KEYS = ["ctrl+x", "ctrl+t", "ctrl+o", "ctrl+e"] as const;
+/** Keys whose action is an involution or a short cycle on screen state (view toggles, the progress view and the todo pane). */
+export const TOGGLE_KEYS = ["ctrl+x", "ctrl+t", "ctrl+o", "ctrl+e", "ctrl+g"] as const;
 
 /**
  * What the app-level key handler does with one input event.
  * - `pass`: not ours; hand it on unchanged (the TUI drops releases for components that did not opt in).
  * - `swallow`: consume without acting.
  * - `handle`: run the normal bindings.
+ *
+ * Ctrl+G is a three-step cycle rather than an involution; the same reasoning applies per stroke, so it shares the guard.
  */
 export type KeyGate = "pass" | "swallow" | "handle";
 

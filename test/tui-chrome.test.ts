@@ -176,7 +176,7 @@ test("shortcuts overlay: Grok modal chrome at 140x40 (80 wide, 32 tall) with sec
 	expect(plain[4]).toBe(`|  - Essentials${" ".repeat(64)}|`);
 	expect(plain[5]).toBe(`|    - Send${" ".repeat(60)}Enter   |`);
 	expect(plain[6]).toBe(`|    - Steer the running turn${" ".repeat(42)}Enter   |`);
-	expect(plain.some((line) => line.includes("> Conversation Navigation (8)"))).toBe(true);
+	expect(plain.some((line) => line.includes("> Conversation Navigation (9)"))).toBe(true);
 	expect(plain.some((line) => line.includes("> Commands (5)"))).toBe(true);
 	expect(plain[30]).toContain("↑/↓ nav  |  e/Space/→ expand  |  ← collapse  |  / search  |  Esc close");
 	expect(plain[31]).toBe(`+${"-".repeat(78)}+`);

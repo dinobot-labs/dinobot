@@ -19,10 +19,11 @@ import {
 } from "@earendil-works/pi-tui";
 import type { UpdateInfo } from "../update.ts";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { SubagentProgress } from "../core/ui-contract.ts";
+import type { SubagentProgress, TodoItem } from "../core/ui-contract.ts";
 import { isFoldablePrompt, renderAgent, renderNotice, renderThinking, renderUser } from "./blocks/messages.ts";
 import { createTakeoverView, isGroupable, renderGroupHeader, renderRoster, renderSubagentRow } from "./blocks/subagents.ts";
-import { renderTool } from "./blocks/tools.ts";
+import { renderRoadmap, turnFinished, type RoadmapRenderer } from "./blocks/roadmap.ts";
+import { renderTool, renderToolLine } from "./blocks/tools.ts";
 import { type FooterHint, type HeaderInfo, PromptBox, promptCaption, ReflowScrollView, renderFooter, renderHeader, renderTurnStatus, renderUpdateNotice, SHORTCUT_SECTIONS, ShortcutsOverlay, shortcutsOverlayOptions } from "./chrome.ts";
 import { brandGradient, MASCOT_SIZE, renderMascot } from "./mascot.ts";
 import { DagPane, displayState, foldRows } from "./panes/dag.ts";
@@ -31,7 +32,7 @@ import { TodoPane } from "./panes/todo.ts";
 import type { AgentBlock, Block, ChatState, NoticeBlock, SubagentBlock, ThinkingBlock, ToolBlock, UserBlock } from "./state.ts";
 import { runningSubagents } from "./state.ts";
 import { ansi, bold, color, cutCorner, glyph, pad, paint, separator, spacing, square, TICK_MS } from "./theme.ts";
-import { entryOpen, initialView, setView, type ViewState, type ViewToggle } from "./view.ts";
+import { entryOpen, initialView, nextToolProgressMode, setView, type ToolProgressMode, type ViewState, type ViewToggle } from "./view.ts";
 
 export type RenderContext = { expanded: boolean; selected: boolean; tick: number; now: number; running: boolean };
 export type BlockRenderer<B extends Block = Block> = (block: B, width: number, ctx: RenderContext) => string[];
@@ -43,9 +44,12 @@ export type BlockRenderers = {
 	agent: BlockRenderer<AgentBlock>;
 	thinking: BlockRenderer<ThinkingBlock>;
 	tool: BlockRenderer<ToolBlock>;
+	/** The one-line summary the running-only progress view shows for an active call. */
+	toolLine: BlockRenderer<ToolBlock>;
 	subagent: BlockRenderer<SubagentBlock>;
 	notice: BlockRenderer<NoticeBlock>;
 	group: GroupRenderer;
+	roadmap: RoadmapRenderer;
 };
 
 export const defaultRenderers: BlockRenderers = {
@@ -53,9 +57,11 @@ export const defaultRenderers: BlockRenderers = {
 	agent: renderAgent,
 	thinking: renderThinking,
 	tool: renderTool,
+	toolLine: renderToolLine,
 	subagent: renderSubagentRow,
 	notice: renderNotice,
 	group: renderGroupHeader,
+	roadmap: renderRoadmap,
 };
 
 /** A chrome row whose lines are recomputed only when `key()` or the width changes. */
@@ -154,6 +160,15 @@ export class Transcript implements Component, Focusable {
 	private readonly flipped: Record<FoldClass, Set<string>> = { tools: new Set(), thinking: new Set(), group: new Set(), fixed: new Set() };
 	private readonly decorated = new WeakMap<string[], { width: number; lines: string[] }[]>();
 	private readonly modes = { tools: false, thinking: false };
+	/** The Ctrl+G progress view: how tool work is shown, independent of the Ctrl+O fold. */
+	private progress: ToolProgressMode = "standard";
+	/** Roadmap tracks, one per turn: every tool id maps to its turn's run, headed by the first tool. */
+	private readonly roadmapRuns = new Map<string, { head: string; callId: string; members: ToolBlock[]; closed: boolean }>();
+	/** Tracks that have appeared at least once, by the head call's `callId`: once shown, a track keeps its place
+	 * instead of blinking, and a reattached snapshot (which renumbers block ids) does not lose the memory. */
+	private readonly roadmapShown = new Set<string>();
+	/** Whether the last sync saw a live run: its end closes the final track (see rebuildRoadmapRuns). */
+	private runOpenSeen = false;
 	private selection: { row: number; slot: number } | undefined;
 	private topCorner = false;
 	/** Tallest collapsed prompt band, per width and block count (prompts never change once pushed). */
@@ -168,6 +183,7 @@ export class Transcript implements Component, Focusable {
 		this.state = state;
 		this.structure = -1;
 		this.selection = undefined;
+		this.roadmapShown.clear();
 		for (const set of Object.values(this.flipped)) set.clear();
 	}
 
@@ -179,6 +195,30 @@ export class Transcript implements Component, Focusable {
 		this.selection = undefined;
 		this.onSelect?.(undefined);
 		this.invalidate();
+	}
+
+	/** The Ctrl+G progress view, which also applies to blocks arriving later; every row is rebuilt from scratch. */
+	setToolsProgress(progress: ToolProgressMode): void {
+		if (this.progress === progress) return;
+		this.progress = progress;
+		this.flipped.tools.clear();
+		this.flipped.group.clear();
+		this.selection = undefined;
+		this.onSelect?.(undefined);
+		this.invalidate();
+	}
+
+	get toolsProgress(): ToolProgressMode {
+		return this.progress;
+	}
+
+	/** In the running-only view a finished entry is noise: completed calls and settled thoughts drop out, errors stay. */
+	private hiddenByProgress(block: Block): boolean {
+		if (this.progress !== "running") return false;
+		if (block.kind === "tool") return block.status === "done" || block.status === "cancelled";
+		if (block.kind === "thinking") return !block.streaming;
+		if (block.kind === "subagent") return block.progress.status === "completed" || block.progress.status === "cancelled";
+		return false;
 	}
 
 	/** Ctrl+E's mode, which also applies to thoughts arriving later; tool folds and the selection are kept. */
@@ -245,6 +285,29 @@ export class Transcript implements Component, Focusable {
 		return [...lines, ...Array.from({ length: fill - lines.length }, () => blank)];
 	}
 
+	/**
+	 * Roadmap tracks span the whole turn, not one chain row: tool calls separated by prose, thoughts or notices stay
+	 * one track, so the progress view never lists individual calls. A user prompt starts the next turn's track, and so
+	 * does the end of the live run: a call left pending by an interrupt must not hide its turn for good.
+	 */
+	private rebuildRoadmapRuns(): void {
+		this.roadmapRuns.clear();
+		let members: ToolBlock[] = [];
+		const flush = (closed: boolean): void => {
+			if (members.length) {
+				const head = members[0] as ToolBlock;
+				const record = { head: head.id, callId: head.callId, members, closed };
+				for (const member of members) this.roadmapRuns.set(member.id, record);
+			}
+			members = [];
+		};
+		for (const block of this.state.data.blocks) {
+			if (block.kind === "tool") members.push(block);
+			else if (block.kind === "user") flush(true);
+		}
+		flush(this.state.data.run === undefined);
+	}
+
 	private sync(): void {
 		const data = this.state.data;
 		const rebuild = data.structure !== this.structure;
@@ -257,15 +320,36 @@ export class Transcript implements Component, Focusable {
 			this.topCorner = false;
 			if (this.selection && this.selection.row >= data.blocks.length) this.selection = undefined;
 		}
+		const appended = data.blocks.length !== this.blockCount;
 		for (let index = this.blockCount; index < data.blocks.length; index++) this.append(index, !rebuild);
+		// A tool row shows its turn's track, so a changed call repaints that track's head row, not just its own.
+		const isTool = (id: string): boolean => {
+			const row = this.rowOf.get(id);
+			if (row === undefined) return false;
+			return (this.rows[row]?.blocks ?? []).some((index) => data.blocks[index]?.kind === "tool");
+		};
+		const dirtyTools = this.progress === "roadmap" ? [...data.dirty].filter(isTool) : [];
+		// Grouping only depends on the block list and on whether the live run is over (it closes the last turn), not on
+		// call statuses — those are read when the track paints.
+		const runOpen = data.run !== undefined;
+		const runsChanged = this.progress === "roadmap" && (rebuild || appended || runOpen !== this.runOpenSeen);
+		if (runsChanged) this.rebuildRoadmapRuns();
+		// A track can gain or lose its line without any of its calls changing (the run ending), so the head rows of
+		// every recalced track are repainted, not only the rows of the calls that changed.
+		const trackRows = new Set<number>();
+		if (runsChanged) for (const record of this.roadmapRuns.values()) {
+			const row = this.rowOf.get(record.head);
+			if (row !== undefined) trackRows.add(row);
+		}
+		this.runOpenSeen = runOpen;
 		if (rebuild) {
 			// Assemble chains before painting them: resizing must not repeatedly paint
 			// every prefix of a tool/thinking run as its members are appended.
 			for (let row = 0; row < this.rows.length; row++) this.rerender(row);
 			data.dirty.clear();
 		}
+		const touched = new Set<number>();
 		if (data.dirty.size > 0) {
-			const touched = new Set<number>();
 			for (const id of data.dirty) {
 				const row = this.rowOf.get(id);
 				if (row !== undefined && !touched.has(row)) {
@@ -273,8 +357,17 @@ export class Transcript implements Component, Focusable {
 					this.rerender(row);
 				}
 			}
+			// A tool change lands on its own row but shows in the turn's track, so rerender the head row too.
+			for (const id of dirtyTools) {
+				const headRow = this.rowOf.get(this.roadmapRuns.get(id)?.head ?? "");
+				if (headRow !== undefined && !touched.has(headRow)) {
+					touched.add(headRow);
+					this.rerender(headRow);
+				}
+			}
 			data.dirty.clear();
 		}
+		if (runsChanged && !rebuild) for (const row of trackRows) if (!touched.has(row)) this.rerender(row);
 	}
 
 	private append(index: number, render = true): void {
@@ -324,7 +417,8 @@ export class Transcript implements Component, Focusable {
 			case "thinking":
 				return this.renderers.thinking(block, width, ctx);
 			case "tool":
-				return this.renderers.tool(block, width, ctx);
+				// The running-only progress view keeps every visible call to one line, whatever the tool would expand into.
+				return this.progress === "running" ? this.renderers.toolLine(block, width, ctx) : this.renderers.tool(block, width, ctx);
 			case "subagent":
 				return this.renderers.subagent(block, width, ctx);
 			case "notice":
@@ -340,6 +434,8 @@ export class Transcript implements Component, Focusable {
 	private scanRun(indices: readonly number[], start: number): { entries: number[]; countable: number[]; end: number } | undefined {
 		// The expanded view cannot produce folded runs; avoid rescanning every suffix.
 		if (this.modes.tools && this.flipped.tools.size === 0) return undefined;
+		// The progress views render their own summaries, so run headers never form there.
+		if (this.progress !== "standard") return undefined;
 		const blocks = this.state.data.blocks;
 		if (!isGroupable(blocks[indices[start] as number] as Block)) return undefined;
 		const entries: number[] = [];
@@ -381,9 +477,37 @@ export class Transcript implements Component, Focusable {
 			animated ||= isAnimated(block);
 		};
 		if (!row.chain) emitBlock(row.blocks[0] as number);
-		else {
+		else if (this.progress === "roadmap") {
+			// One track per finished turn over every tool call, wherever the chain row sits: the first call of the turn
+			// emits the whole turn's track and every other call (and settled thought) is hidden, so the progress view
+			// never lists individual calls. A turn still working emits nothing, so the transcript only carries what
+			// each turn came to.
+			for (const index of row.blocks) {
+				const block = blocks[index] as Block;
+				if (block.kind === "tool") {
+					const run = this.roadmapRuns.get(block.id);
+					if (run === undefined || run.head !== block.id) continue;
+					// A turn appears once it has finished; from then on it keeps its line and follows later calls, so
+					// the view never blinks while the same turn keeps working.
+					if (!this.roadmapShown.has(run.callId) && !turnFinished(run.members, run.closed)) continue;
+					this.roadmapShown.add(run.callId);
+					const lines = this.renderers.roadmap(run.members, area, { ...base, expanded: false, selected: selectedSlot === slots.length });
+					if (lines.length === 0) continue;
+					emit({ key: `roadmap:${block.id}`, block: index, foldable: false, expanded: false }, lines);
+					// A track has no clock or spinner of its own, so it never asks for animation frames.
+					continue;
+				}
+				if (block.kind === "thinking" && !block.streaming) continue;
+				emitBlock(index);
+			}
+		} else {
 			let k = 0;
 			while (k < row.blocks.length) {
+				const block = blocks[row.blocks[k] as number] as Block;
+				if (this.hiddenByProgress(block)) {
+					k++;
+					continue;
+				}
 				const run = this.scanRun(row.blocks, k);
 				if (run === undefined) {
 					emitBlock(row.blocks[k] as number);
@@ -401,10 +525,20 @@ export class Transcript implements Component, Focusable {
 					const index = row.blocks[position] as number;
 					const block = blocks[index] as Block;
 					if (!open && block.kind !== "tool" && block.kind !== "subagent") continue;
+					if (this.hiddenByProgress(block)) continue;
 					emitBlock(index, header);
 				}
 				k = run.end;
 			}
+		}
+		if (slots.length === 0) {
+			// Every entry of the row sits outside the progress view; the row itself leaves no trace.
+			row.slots = slots;
+			row.animated = false;
+			row.inner = undefined;
+			row.bands = [];
+			row.raw = undefined;
+			return { lines: [], cornerAbove: false };
 		}
 		body.push(blank);
 		const selected = selectedSlot >= 0 ? slots[selectedSlot] : undefined;
@@ -805,6 +939,8 @@ export class Screen {
 	private modals: { component: Modal; handle: OverlayHandle }[] = [];
 	private takeover: { source: TakeoverSource; root: Component; transcript: Transcript; unsubscribe: () => void } | undefined;
 	private viewState: ViewState = initialView;
+	/** The Ctrl+G progress view, saved with the display preferences; separate from Ctrl+O's fold. */
+	private progressMode: ToolProgressMode = "standard";
 	private tick = 0;
 	private stopped = false;
 	private timer: ReturnType<typeof setInterval> | undefined;
@@ -1064,6 +1200,25 @@ export class Screen {
 		return this.viewState.tools;
 	}
 
+	get toolsProgress(): ToolProgressMode {
+		return this.progressMode;
+	}
+
+	/** The Ctrl+G progress view, applied to the main transcript and any takeover. */
+	setToolsProgress(progress: ToolProgressMode): void {
+		if (this.progressMode === progress) return;
+		this.progressMode = progress;
+		for (const transcript of this.transcripts()) transcript.setToolsProgress(progress);
+		this.tui.requestRender();
+	}
+
+	/** Ctrl+G: standard list, then one line per active call, then roadmap tracks, then back. */
+	cycleToolsProgress(): ToolProgressMode {
+		const next = nextToolProgressMode(this.progressMode);
+		this.setToolsProgress(next);
+		return next;
+	}
+
 	/** The only writer of the view state; each changed coordinate runs its effect once, an unchanged one is a no-op. */
 	setView(key: ViewToggle, value: boolean): void {
 		const next = setView(this.viewState, key, value);
@@ -1094,6 +1249,7 @@ export class Screen {
 		const transcript = new Transcript(source.state);
 		transcript.setToolsExpanded(this.viewState.tools);
 		transcript.setThinkingExpanded(this.viewState.thinking);
+		transcript.setToolsProgress(this.progressMode);
 		transcript.onOpen = (progress) => this.transcript.onOpen?.(progress);
 		const header = new Region((width) => ["", renderHeader(source.header(), width), ""], () => JSON.stringify(source.header()));
 		const view = createTakeoverView({
@@ -1283,32 +1439,38 @@ export class Screen {
 		const transcript = this.takeover?.transcript ?? this.transcript;
 		const thinking: FooterHint = ["Ctrl+e", this.viewState.thinking ? "collapse thinking" : "expand thinking"];
 		const shortcuts: FooterHint = ["Ctrl+x", "shortcuts"];
-		const details: FooterHint = ["Ctrl+o", this.toolsExpanded ? "compact tools" : "expand tools"];
+		// The progress hint names the mode that is on screen now, so the bar never claims a view the transcript is
+		// not showing; it always shows (the input bar's own footer), standing in for Ctrl+O's fold, which has
+		// nothing to fold while calls are hidden or summarized.
+		const progress: FooterHint = ["Ctrl+g", this.progressMode === "standard" ? "All tools" : this.progressMode === "running" ? "Running tools" : "Roadmap"];
+		// In the standard list Ctrl+O and Ctrl+G are both on offer; keeping the bar's hint count at six
+		// keeps the whole row inside 120 columns (a seventh hint would be dropped by renderFooter).
+		const toolHints: FooterHint[] = [progress];
 		switch (this.mode) {
 			case "takeover":
-				return [["q/Esc", "back"], ["Enter", "open"], details, thinking, shortcuts];
+				return [["q/Esc", "back"], ["Enter", "open"], ...toolHints, thinking, shortcuts];
 			case "todo":
 				return [...(this.todoPane.switchable() ? [["←/→", "plan / todo"] as FooterHint] : []), ["h", "hide done"], shortcuts];
 			case "transcript": {
 				const info = transcript.selectionInfo();
 				const fold: FooterHint[] = info?.foldable ? [info.expanded ? ["←", "collapse"] : ["→", "expand"]] : [];
-				return [...fold, ["Enter", "open"], details, thinking, shortcuts];
+				return [...fold, ["Enter", "open"], ...toolHints, thinking, shortcuts];
 			}
 			case "prompt":
 				if (this.prompt.answer !== undefined) return [["Enter", "answer"], ["Esc", "cancel"], shortcuts];
 				if (this.prompt.menuOpen) return [["↑/↓", "select"], ["Tab", "complete"], ["Enter", "accept"], ["Esc", "close"], shortcuts];
 				const reasoning: FooterHint[] = this.reasoningUsable ? [["Shift+Tab", "reasoning"]] : [];
 				if (this.prompt.getText() !== "") return [["Enter", this.state.data.run ? "steer" : "send"], ...reasoning, ["Shift+Enter", "newline"], ["Tab", "transcript"], shortcuts];
-				if (this.queueKeys) return [["Enter", "send now"], ["↓", "edit queued"], ...reasoning, ["Tab", "transcript"], ...(this.state.data.run ? [["Esc", "cancel"] as FooterHint] : []), details, shortcuts];
-				if (this.state.data.run) return [...reasoning, ["Tab", "transcript"], ["Esc", "cancel"], details, shortcuts];
-				return [...reasoning, ["Tab", "transcript"], details, shortcuts];
+				if (this.queueKeys) return [["Enter", "send now"], ["↓", "edit queued"], ...reasoning, ["Tab", "transcript"], ...(this.state.data.run ? [["Esc", "cancel"] as FooterHint] : []), ...toolHints, shortcuts];
+				if (this.state.data.run) return [...reasoning, ["Tab", "transcript"], ["Esc", "cancel"], ...toolHints, shortcuts];
+				return [...reasoning, ["Tab", "transcript"], ...toolHints, shortcuts];
 		}
 	}
 
 	private footerKey(): string {
 		const transcript = this.takeover?.transcript ?? this.transcript;
 		const info = transcript.selectionInfo();
-		return `${this.reasoningUsable}:${this.mode}:${this.prompt.getText() === ""}:${this.prompt.menuOpen}:${this.prompt.answer?.type}:${this.state.data.run !== undefined}:${this.welcome}:${this.modals.length}:${info?.foldable}:${info?.expanded}:${this.viewState.tools}:${this.viewState.thinking}:${this.viewState.shortcuts}:${this.mode === "todo" && this.todoPane.switchable()}:${this.queueKeys}`;
+		return `${this.reasoningUsable}:${this.mode}:${this.prompt.getText() === ""}:${this.prompt.menuOpen}:${this.prompt.answer?.type}:${this.state.data.run !== undefined}:${this.welcome}:${this.modals.length}:${info?.foldable}:${info?.expanded}:${this.viewState.tools}:${this.viewState.thinking}:${this.viewState.shortcuts}:${this.progressMode}:${this.mode === "todo" && this.todoPane.switchable()}:${this.queueKeys}`;
 	}
 
 	private footerText(): string {
