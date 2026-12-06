@@ -1,0 +1,241 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { renderLayoutFrame } from "../node_modules/@earendil-works/pi-tui/dist/layout.js";
+import { MemoryTerminal } from "../script/bench/tui-render.ts";
+import type { Manifest } from "../src/manifest.ts";
+import { ChatApp } from "../src/tui/app.ts";
+import type { ApiClient } from "../src/tui/client.ts";
+import { FileTuiPreferences, type TuiPreferencesStore } from "../src/tui/preferences.ts";
+import { defaultRenderers, Transcript } from "../src/tui/screen.ts";
+import { ChatState, type ToolBlock } from "../src/tui/state.ts";
+import { nextToolProgressMode, type ToolProgressMode } from "../src/tui/view.ts";
+
+let ids = 0;
+const tool = (status: ToolBlock["status"], name = "bash", args: ToolBlock["args"] = { command: "pwd" }): ToolBlock => ({
+	kind: "tool", id: `c${++ids}`, version: 1, callId: `c${ids}`, name, args, status, output: "", startedAt: 0,
+});
+const plain = (transcript: Transcript, width = 100): string => transcript.render(width).map(stripTerminalSequences).join("\n");
+
+test("the Ctrl+G cycle visits running-only and roadmap and returns to standard", () => {
+	let mode: ToolProgressMode = "standard";
+	const seen: ToolProgressMode[] = [];
+	for (let step = 0; step < 6; step++) {
+		mode = nextToolProgressMode(mode);
+		seen.push(mode);
+	}
+	expect(seen).toEqual(["running", "roadmap", "standard", "running", "roadmap", "standard"]);
+});
+
+test("running-only view hides finished calls, keeps each active call on one line, and keeps errors", () => {
+	const state = new ChatState();
+	const finished = tool("done");
+	const failed = tool("error", "bash", { command: "exit 1" });
+	const running = tool("running", "bash", { command: "sleep 5" });
+	const thought = { kind: "thinking", id: `t${++ids}`, version: 1, text: "plan", startedAt: 0, endedAt: 1, streaming: false } as const;
+	state.data.blocks.push(finished, thought, failed, running, { kind: "user", id: `u${++ids}`, version: 1, text: "hi", at: 0 });
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("running");
+	const lines = plain(transcript).split("\n").filter((line) => line.trim() !== "");
+	expect(lines.join("\n")).not.toContain("pwd");
+	expect(lines.join("\n")).not.toContain("plan");
+	expect(lines.join("\n")).toContain("exit 1");
+	expect(lines.filter((line) => line.includes("sleep 5"))).toHaveLength(1);
+	// The finished call leaves no row behind, not even a blank gap.
+	expect(lines.filter((line) => line.includes("pwd"))).toHaveLength(0);
+});
+
+test("a call that finishes while the running-only view is up drops out of its row", () => {
+	const state = new ChatState();
+	const block = tool("running", "bash", { command: "sleep 5" });
+	const later = tool("running", "read", { path: "src/a.ts" });
+	state.data.blocks.push(block, later);
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("running");
+	expect(plain(transcript)).toContain("sleep 5");
+	block.status = "done";
+	block.version++;
+	state.data.dirty.add(block.id);
+	const after = plain(transcript);
+	expect(after).not.toContain("sleep 5");
+	expect(after).toContain("src/a.ts");
+});
+
+test("roadmap view replaces a run's calls with one progress track and keeps live thoughts", () => {
+	const state = new ChatState();
+	state.data.blocks.push(
+		tool("done"), tool("done"), tool("error", "bash", { command: "exit 1" }), tool("running", "bash", { command: "sleep 5" }),
+		{ kind: "thinking", id: `t${++ids}`, version: 1, text: "settled", startedAt: 0, endedAt: 1, streaming: false } as never,
+	);
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	const text = plain(transcript);
+	expect(text).not.toContain("pwd");
+	expect(text).not.toContain("settled");
+	expect(text).toContain("2/4");
+	expect(text).toContain("1 failed");
+	expect(text).toContain("sleep 5");
+});
+
+test("roadmap view shows the plan's track above the active run's track", () => {
+	const state = new ChatState();
+	state.data.blocks.push(tool("done"), tool("running", "bash", { command: "sleep 5" }));
+	state.data.todos = [
+		{ id: "1", content: "read the code", status: "completed" },
+		{ id: "2", content: "add the mode", status: "in_progress" },
+		{ id: "3", content: "test it", status: "pending" },
+	];
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	const text = plain(transcript);
+	expect(text).toContain("1/3");
+	expect(text).toContain("add the mode");
+	expect(text).toContain("1/2");
+});
+
+test("roadmap view collapses long runs to head, ellipsis and tail marks", () => {
+	const state = new ChatState();
+	state.data.blocks.push(...Array.from({ length: 20 }, () => tool("done")));
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	const text = plain(transcript);
+	expect(text).toContain("...");
+	expect(text).toContain("20/20");
+});
+
+test("roadmap view merges calls separated by prose into one track and never lists individual calls", () => {
+	const state = new ChatState();
+	state.data.blocks.push(
+		tool("done", "bash", { command: "echo one" }),
+		{ kind: "agent", id: `a${++ids}`, version: 1, text: "중간 답변", at: 0, streaming: false },
+		tool("done", "bash", { command: "echo two" }),
+		tool("running", "bash", { command: "sleep 5" }),
+	);
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	const text = plain(transcript);
+	expect(text).toContain("중간 답변");
+	expect(text).toContain("2/3");
+	expect(text).toContain("sleep 5");
+	// 개별 호출 나열은 없다: 트랙 하나만 도구를 대표한다.
+	expect(text).not.toContain("echo one");
+	expect(text).not.toContain("echo two");
+	expect(text.match(/echo/g) ?? []).toHaveLength(0);
+});
+
+test("a user prompt starts a new roadmap track", () => {
+	const state = new ChatState();
+	state.data.blocks.push(
+		tool("done", "bash", { command: "echo one" }),
+		{ kind: "user", id: `u${++ids}`, version: 1, text: "다음 작업", at: 0 },
+		tool("done", "read", { path: "src/b.ts" }),
+	);
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	const text = plain(transcript);
+	// 턴마다 트랙 하나: 마지막 단계 요약은 트랙에 한 번, 개별 나열 행은 없다.
+	expect(text.match(/✓\s+1\/1/g)?.length).toBe(2);
+	expect(text.split("echo one").length - 1).toBe(1);
+	expect(text).toContain("src/b.ts");
+});
+
+test("a call that finishes updates the roadmap track even when its own row is hidden", () => {
+	const state = new ChatState();
+	const first = tool("running", "bash", { command: "echo one" });
+	state.data.blocks.push(first, tool("running", "bash", { command: "sleep 5" }));
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	expect(plain(transcript)).toContain("0/2");
+	first.status = "done";
+	first.version++;
+	state.data.dirty.add(first.id);
+	const text = plain(transcript);
+	expect(text).toContain("1/2");
+	expect(text).not.toContain("echo one");
+});
+
+test("switching back to standard restores every call and the fold modes", () => {
+	const state = new ChatState();
+	state.data.blocks.push(tool("done", "bash", { command: "echo one" }), tool("running", "bash", { command: "sleep 5" }));
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	const roadmapped = plain(transcript);
+	expect(roadmapped).toContain("sleep 5");
+	expect(roadmapped).not.toContain("echo one");
+	transcript.setToolsProgress("standard");
+	expect(plain(transcript)).toContain("echo one");
+	expect(plain(transcript)).toContain("sleep 5");
+});
+
+class InputTerminal extends MemoryTerminal {
+	onInput: ((data: string) => void) | undefined;
+	override start(onInput: (data: string) => void, onResize: () => void): void {
+		this.onInput = onInput;
+		super.start(onInput, onResize);
+	}
+}
+const manifest = { model: { provider: "fake", modelId: "fake" }, toolMode: "hybrid" } as Manifest;
+const client = {
+	commands: async () => [],
+	threadModel: async () => ({ model: "fake/fake", thinkingLevel: "off", supportedThinkingLevels: ["off"] }),
+	events: async () => {},
+} as unknown as ApiClient;
+function app(preferences: TuiPreferencesStore) {
+	const terminal = new InputTerminal(100, 30);
+	const chat = new ChatApp(client, manifest, "main", undefined, undefined, 10000, terminal, { preferences });
+	chat.start();
+	return { chat, terminal };
+}
+
+test("the footer swaps Ctrl+O's hint for the next progress mode outside the standard list", () => {
+	const terminal = new InputTerminal(120, 40);
+	const chat = new ChatApp(client, manifest, "main", undefined, undefined, 10000, terminal, { preferences: { load: () => ({ toolsExpanded: false }), save() {} } });
+	chat.start();
+	try {
+		const footer = (): string => renderLayoutFrame(chat.screen["root"], 120, 40, () => {}).lines.map(stripTerminalSequences).join("\n");
+		// The welcome screen shows the version line, so start a run to see the hints bar.
+		chat.chat.apply({ type: "run_start", inputs: [] });
+		// The bar keeps six hints in every progress mode: Ctrl+O's fold has no listing to flip while
+		// calls are summarized, so the always-on Ctrl+G hint stands in for it inside 120 columns.
+		expect(footer()).toContain("Ctrl+g:running tools");
+		expect(footer()).not.toContain("Ctrl+o");
+		chat.screen.setToolsProgress("running");
+		expect(footer()).toContain("Ctrl+g:Roadmap");
+		chat.screen.setToolsProgress("roadmap");
+		expect(footer()).toContain("Ctrl+g:all tools");
+	} finally {
+		chat.screen.stop();
+	}
+});
+
+test("Ctrl+G cycles the progress view, saves it, and a fresh app restores it", () => {
+	const dir = mkdtempSync(join(tmpdir(), "dinobot-progress-"));
+	const path = join(dir, "tui.json");
+	const first = app(new FileTuiPreferences(path));
+	try {
+		expect(first.chat.screen.toolsProgress).toBe("standard");
+		first.terminal.onInput?.("\x07");
+		expect(first.chat.screen.toolsProgress).toBe("running");
+		expect(new FileTuiPreferences(path).load().toolsProgress).toBe("running");
+		first.terminal.onInput?.("\x07");
+		expect(first.chat.screen.toolsProgress).toBe("roadmap");
+		// Held key: repeats are swallowed, so a press, repeats and a release advance exactly one step.
+		first.terminal.onInput?.("\x1b[103;5:2u");
+		expect(first.chat.screen.toolsProgress).toBe("roadmap");
+		const restarted = app(new FileTuiPreferences(path));
+		try {
+			expect(restarted.chat.screen.toolsProgress).toBe("roadmap");
+			restarted.terminal.onInput?.("\x07");
+			expect(restarted.chat.screen.toolsProgress).toBe("standard");
+			// Back at standard the key is omitted, so older binaries read the file unchanged.
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ version: 1, toolsExpanded: false });
+		} finally {
+			restarted.chat.screen.stop();
+		}
+	} finally {
+		first.chat.screen.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
