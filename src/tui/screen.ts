@@ -163,10 +163,12 @@ export class Transcript implements Component, Focusable {
 	/** The Ctrl+G progress view: how tool work is shown, independent of the Ctrl+O fold. */
 	private progress: ToolProgressMode = "standard";
 	/** Roadmap tracks, one per turn: every tool id maps to its turn's run, headed by the first tool. */
-	private readonly roadmapRuns = new Map<string, { head: string; members: ToolBlock[]; closed: boolean }>();
-	/** Turn heads whose track has appeared at least once: once shown, a track keeps its place instead of blinking. */
+	private readonly roadmapRuns = new Map<string, { head: string; callId: string; members: ToolBlock[]; closed: boolean }>();
+	/** Tracks that have appeared at least once, by the head call's `callId`: once shown, a track keeps its place
+	 * instead of blinking, and a reattached snapshot (which renumbers block ids) does not lose the memory. */
 	private readonly roadmapShown = new Set<string>();
-	private todosVersionSeen = -1;
+	/** Whether the last sync saw a live run: its end closes the final track (see rebuildRoadmapRuns). */
+	private runOpenSeen = false;
 	private selection: { row: number; slot: number } | undefined;
 	private topCorner = false;
 	/** Tallest collapsed prompt band, per width and block count (prompts never change once pushed). */
@@ -285,14 +287,16 @@ export class Transcript implements Component, Focusable {
 
 	/**
 	 * Roadmap tracks span the whole turn, not one chain row: tool calls separated by prose, thoughts or notices stay
-	 * one track, so the progress view never lists individual calls. A user prompt starts the next turn's track.
+	 * one track, so the progress view never lists individual calls. A user prompt starts the next turn's track, and so
+	 * does the end of the live run: a call left pending by an interrupt must not hide its turn for good.
 	 */
 	private rebuildRoadmapRuns(): void {
 		this.roadmapRuns.clear();
 		let members: ToolBlock[] = [];
 		const flush = (closed: boolean): void => {
 			if (members.length) {
-				const record = { head: (members[0] as ToolBlock).id, members, closed };
+				const head = members[0] as ToolBlock;
+				const record = { head: head.id, callId: head.callId, members, closed };
 				for (const member of members) this.roadmapRuns.set(member.id, record);
 			}
 			members = [];
@@ -301,7 +305,7 @@ export class Transcript implements Component, Focusable {
 			if (block.kind === "tool") members.push(block);
 			else if (block.kind === "user") flush(true);
 		}
-		flush(false);
+		flush(this.state.data.run === undefined);
 	}
 
 	private sync(): void {
@@ -316,19 +320,36 @@ export class Transcript implements Component, Focusable {
 			this.topCorner = false;
 			if (this.selection && this.selection.row >= data.blocks.length) this.selection = undefined;
 		}
+		const appended = data.blocks.length !== this.blockCount;
 		for (let index = this.blockCount; index < data.blocks.length; index++) this.append(index, !rebuild);
-		// The roadmap spans rows, so a tool change anywhere rerenders its track's head row, not just its own.
-		const dirtyTools = this.progress === "roadmap" ? [...data.dirty].filter((id) => (data.blocks[this.rowOf.get(id) ?? -1] as Block | undefined)?.kind === "tool") : [];
-		if (this.progress === "roadmap" && (rebuild || dirtyTools.length > 0 || data.todosVersion !== this.todosVersionSeen)) this.rebuildRoadmapRuns();
-		this.todosVersionSeen = data.todosVersion;
+		// A tool row shows its turn's track, so a changed call repaints that track's head row, not just its own.
+		const isTool = (id: string): boolean => {
+			const row = this.rowOf.get(id);
+			if (row === undefined) return false;
+			return (this.rows[row]?.blocks ?? []).some((index) => data.blocks[index]?.kind === "tool");
+		};
+		const dirtyTools = this.progress === "roadmap" ? [...data.dirty].filter(isTool) : [];
+		// Grouping only depends on the block list and on whether the live run is over (it closes the last turn), not on
+		// call statuses — those are read when the track paints.
+		const runOpen = data.run !== undefined;
+		const runsChanged = this.progress === "roadmap" && (rebuild || appended || runOpen !== this.runOpenSeen);
+		if (runsChanged) this.rebuildRoadmapRuns();
+		// A track can gain or lose its line without any of its calls changing (the run ending), so the head rows of
+		// every recalced track are repainted, not only the rows of the calls that changed.
+		const trackRows = new Set<number>();
+		if (runsChanged) for (const record of this.roadmapRuns.values()) {
+			const row = this.rowOf.get(record.head);
+			if (row !== undefined) trackRows.add(row);
+		}
+		this.runOpenSeen = runOpen;
 		if (rebuild) {
 			// Assemble chains before painting them: resizing must not repeatedly paint
 			// every prefix of a tool/thinking run as its members are appended.
 			for (let row = 0; row < this.rows.length; row++) this.rerender(row);
 			data.dirty.clear();
 		}
+		const touched = new Set<number>();
 		if (data.dirty.size > 0) {
-			const touched = new Set<number>();
 			for (const id of data.dirty) {
 				const row = this.rowOf.get(id);
 				if (row !== undefined && !touched.has(row)) {
@@ -346,6 +367,7 @@ export class Transcript implements Component, Focusable {
 			}
 			data.dirty.clear();
 		}
+		if (runsChanged && !rebuild) for (const row of trackRows) if (!touched.has(row)) this.rerender(row);
 	}
 
 	private append(index: number, render = true): void {
@@ -467,12 +489,12 @@ export class Transcript implements Component, Focusable {
 					if (run === undefined || run.head !== block.id) continue;
 					// A turn appears once it has finished; from then on it keeps its line and follows later calls, so
 					// the view never blinks while the same turn keeps working.
-					if (!this.roadmapShown.has(run.head) && !turnFinished(run.members, run.closed)) continue;
-					this.roadmapShown.add(run.head);
+					if (!this.roadmapShown.has(run.callId) && !turnFinished(run.members, run.closed)) continue;
+					this.roadmapShown.add(run.callId);
 					const lines = this.renderers.roadmap(run.members, area, { ...base, expanded: false, selected: selectedSlot === slots.length });
 					if (lines.length === 0) continue;
 					emit({ key: `roadmap:${block.id}`, block: index, foldable: false, expanded: false }, lines);
-					animated ||= run.members.some(isAnimated);
+					// A track has no clock or spinner of its own, so it never asks for animation frames.
 					continue;
 				}
 				if (block.kind === "thinking" && !block.streaming) continue;

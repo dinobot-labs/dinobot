@@ -5,9 +5,10 @@ import type { RenderContext } from "../screen.ts";
 import { toolSummary } from "./tools.ts";
 
 /**
- * The roadmap progress view: one line per finished turn, drawn as a status-mark track plus a count and the step that
- * mattered. Marks reuse the todo vocabulary (Grok's step list), so a turn reads as the same kind of checklist as the
- * plan. A turn still working leaves no line at all — the view is what each turn came to, not a live log.
+ * The roadmap progress view: one line per turn, drawn as a status-mark track plus a count and the step that mattered.
+ * Marks reuse the todo vocabulary (Grok's step list), so a turn reads as the same kind of checklist as the plan. A
+ * turn leaves no line until it has finished once; from then on its line stays and follows later calls, so a turn the
+ * person is watching never blinks in and out (see the transcript's shown-track set).
  */
 export type RoadmapRenderer = (tools: readonly ToolBlock[], width: number, ctx: RenderContext) => string[];
 
@@ -17,7 +18,7 @@ const indent = " ".repeat(spacing.bullet);
 
 type Mark = { text: string; style: (text: string) => string };
 
-/** One mark per tool call, in the todo vocabulary; a settled track never shows a live head. */
+/** One mark per tool call, in the todo vocabulary; a track shown while its turn keeps working marks the live call. */
 function toolMark(block: ToolBlock): Mark {
 	switch (block.status) {
 		case "done": return { text: icons().status.done, style: color.accentSuccess };
@@ -59,11 +60,13 @@ function runLine(tools: readonly ToolBlock[], width: number): string {
 const terminal = (block: ToolBlock): boolean => block.status === "done" || block.status === "error" || block.status === "cancelled";
 
 /**
- * Whether the turn has finished once: every call is terminal, or the user already moved past it (`closed`) — a
- * `pending` leftover from an interrupted call can then never start, so it must not swallow the whole turn.
+ * Whether the turn has finished once: no call is still running, and either every call is terminal or the user already
+ * moved past it (`closed`) — a `pending` leftover from an interrupted call can then never start, so it must not
+ * swallow the whole turn. A call that is still running keeps the turn open even when a steer inserted a prompt after
+ * it: that call is what the person is watching, and the track appears when it settles (or stays, once shown).
  */
 export const turnFinished = (tools: readonly ToolBlock[], closed: boolean): boolean =>
-	tools.length > 0 && (closed || tools.every(terminal));
+	tools.length > 0 && !tools.some((block) => block.status === "running") && (closed || tools.every(terminal));
 
 /**
  * The roadmap slot of one turn: its track line. Visibility is the transcript's call (see `turnFinished` and the

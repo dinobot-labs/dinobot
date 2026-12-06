@@ -18,6 +18,9 @@ const tool = (status: ToolBlock["status"], name = "bash", args: ToolBlock["args"
 	kind: "tool", id: `c${++ids}`, version: 1, callId: `c${ids}`, name, args, status, output: "", startedAt: 0,
 });
 const plain = (transcript: Transcript, width = 100): string => transcript.render(width).map(stripTerminalSequences).join("\n");
+/** A live run: a tool can only be `running` while the thread has one, and its end is a turn boundary too. */
+const openRun = (state: ChatState): void => { state.data.run = { startedAt: 0, phase: "tool", phaseStartedAt: 0 }; };
+const endRun = (state: ChatState): void => { state.data.run = undefined; };
 
 test("the Ctrl+G cycle visits running-only and roadmap and returns to standard", () => {
 	let mode: ToolProgressMode = "standard";
@@ -82,6 +85,7 @@ test("a turn that is still working leaves no track at all", () => {
 	const state = new ChatState();
 	const settled = tool("done");
 	const active = tool("running", "bash", { command: "sleep 5" });
+	openRun(state);
 	state.data.blocks.push(settled, active);
 	state.data.todos = [
 		{ id: "1", content: "read the code", status: "completed" },
@@ -166,6 +170,7 @@ test("a turn the user moved past still leaves a track when a call never ran", ()
 test("a track that has appeared stays on screen while the same turn keeps working", () => {
 	const state = new ChatState();
 	const first = tool("running", "bash", { command: "echo one" });
+	openRun(state);
 	state.data.blocks.push(first);
 	const transcript = new Transcript(state, defaultRenderers);
 	transcript.setToolsProgress("roadmap");
@@ -193,6 +198,7 @@ test("a call that finishes updates the roadmap track even when its own row is hi
 	const state = new ChatState();
 	const first = tool("running", "bash", { command: "echo one" });
 	const second = tool("running", "bash", { command: "sleep 5" });
+	openRun(state);
 	state.data.blocks.push(first, second);
 	const transcript = new Transcript(state, defaultRenderers);
 	transcript.setToolsProgress("roadmap");
@@ -210,8 +216,60 @@ test("a call that finishes updates the roadmap track even when its own row is hi
 	expect(text).not.toContain("echo one");
 });
 
+test("the run ending closes the last track even when an interrupted call was left pending", () => {
+	const state = new ChatState();
+	openRun(state);
+	const done = tool("done", "read", { path: "src/a.ts" });
+	const skipped = tool("pending", "bash", { command: "echo never ran" });
+	state.data.blocks.push(done, skipped);
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	// 실행 중인 런이 살아 있는 동안에는 그 턴이 끝나지 않았다: 
+	expect(plain(transcript)).toBe("");
+	// 런이 끝나면(중단으로 pending이 남아도) 그 턴은 지나간 것이다: 한 줄로 남는다.
+	endRun(state);
+	const text = plain(transcript);
+	expect(text).toContain("1/2");
+	expect(text).toContain("src/a.ts");
+});
+
+test("a track updates mid-session when its calls span several rows", () => {
+	// 한 턴의 호출이 prose와 생각으로 나뉘어 여러 행에 걸치면, 행 인덱스와 블록 인덱스가 어긋난다 —
+	// 그 상태에서도 호출이 끝나면 헤드 행이 다시 그려져야 한다(전체 리빌드 없이).
+	const state = new ChatState();
+	openRun(state);
+	const first = tool("done", "bash", { command: "echo one" });
+	state.data.blocks.push(first, { kind: "agent", id: `a${++ids}`, version: 1, text: "설명 문단", at: 0, streaming: false });
+	const second = tool("running", "bash", { command: "echo two" });
+	state.data.blocks.push({ kind: "thinking", id: `t${++ids}`, version: 1, text: "생각", startedAt: 0, endedAt: 1, streaming: false }, second);
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	// 아직 한 호출이 도는 동안에는 트랙이 없다(설명 문단만 그대로 보인다).
+	expect(plain(transcript)).not.toContain("2/2");
+	second.status = "done";
+	second.version++;
+	state.data.dirty.add(second.id);
+	// 부분 갱신(구조 변경 없음)만으로 트랙이 나타난다.
+	expect(plain(transcript)).toContain("2/2");
+	expect(plain(transcript)).toContain("echo two");
+});
+
+test("a prompt closing an interrupted turn repaints that turn's track without a full rebuild", () => {
+	const state = new ChatState();
+	openRun(state);
+	const skipped = tool("pending", "bash", { command: "echo skipped" });
+	state.data.blocks.push(skipped);
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	expect(plain(transcript)).toBe("");
+	// user 블록이 추가되면 그 런은 closed가 되고, 헤드 행이 다시 그려져 트랙이 나타난다.
+	state.data.blocks.push({ kind: "user", id: `u${++ids}`, version: 1, text: "다음", at: 0 });
+	expect(plain(transcript)).toContain("0/1");
+});
+
 test("switching back to standard restores every call and the fold modes", () => {
 	const state = new ChatState();
+	openRun(state);
 	state.data.blocks.push(tool("done", "bash", { command: "echo one" }), tool("running", "bash", { command: "sleep 5" }));
 	const transcript = new Transcript(state, defaultRenderers);
 	transcript.setToolsProgress("roadmap");
