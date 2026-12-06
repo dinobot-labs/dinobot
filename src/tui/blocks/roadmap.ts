@@ -9,7 +9,7 @@ import { toolSummary } from "./tools.ts";
  * mattered. Marks reuse the todo vocabulary (Grok's step list), so a turn reads as the same kind of checklist as the
  * plan. A turn still working leaves no line at all — the view is what each turn came to, not a live log.
  */
-export type RoadmapRenderer = (tools: readonly ToolBlock[], closed: boolean, width: number, ctx: RenderContext) => string[];
+export type RoadmapRenderer = (tools: readonly ToolBlock[], width: number, ctx: RenderContext) => string[];
 
 /** The track shows this many marks before it collapses to head, ellipsis and tail. */
 const MAX_MARKS = 12;
@@ -59,13 +59,18 @@ function runLine(tools: readonly ToolBlock[], width: number): string {
 const terminal = (block: ToolBlock): boolean => block.status === "done" || block.status === "error" || block.status === "cancelled";
 
 /**
- * The roadmap slot of one turn: its single track line once the turn is finished, or nothing at all while it still
- * has work. A turn the user already moved past (`closed`) counts as finished even when a call never ran — `pending`
- * leftovers from an interrupted call cannot start in it again, so they must not swallow the whole turn.
+ * Whether the turn has finished once: every call is terminal, or the user already moved past it (`closed`) — a
+ * `pending` leftover from an interrupted call can then never start, so it must not swallow the whole turn.
  */
-export function renderRoadmap(tools: readonly ToolBlock[], closed: boolean, width: number, _ctx: RenderContext): string[] {
+export const turnFinished = (tools: readonly ToolBlock[], closed: boolean): boolean =>
+	tools.length > 0 && (closed || tools.every(terminal));
+
+/**
+ * The roadmap slot of one turn: its track line. Visibility is the transcript's call (see `turnFinished` and the
+ * shown-run set): a track that has once appeared keeps its place and follows later calls in the same turn, so the
+ * view never blinks between one call settling and the next starting.
+ */
+export function renderRoadmap(tools: readonly ToolBlock[], width: number, _ctx: RenderContext): string[] {
 	if (tools.length === 0) return [];
-	if (tools.some((block) => block.status === "running")) return [];
-	if (!closed && !tools.every(terminal)) return [];
 	return [runLine(tools, width)];
 }

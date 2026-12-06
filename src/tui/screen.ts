@@ -22,7 +22,7 @@ import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { SubagentProgress, TodoItem } from "../core/ui-contract.ts";
 import { isFoldablePrompt, renderAgent, renderNotice, renderThinking, renderUser } from "./blocks/messages.ts";
 import { createTakeoverView, isGroupable, renderGroupHeader, renderRoster, renderSubagentRow } from "./blocks/subagents.ts";
-import { renderRoadmap, type RoadmapRenderer } from "./blocks/roadmap.ts";
+import { renderRoadmap, turnFinished, type RoadmapRenderer } from "./blocks/roadmap.ts";
 import { renderTool, renderToolLine } from "./blocks/tools.ts";
 import { type FooterHint, type HeaderInfo, PromptBox, promptCaption, ReflowScrollView, renderFooter, renderHeader, renderTurnStatus, renderUpdateNotice, SHORTCUT_SECTIONS, ShortcutsOverlay, shortcutsOverlayOptions } from "./chrome.ts";
 import { brandGradient, MASCOT_SIZE, renderMascot } from "./mascot.ts";
@@ -164,6 +164,8 @@ export class Transcript implements Component, Focusable {
 	private progress: ToolProgressMode = "standard";
 	/** Roadmap tracks, one per turn: every tool id maps to its turn's run, headed by the first tool. */
 	private readonly roadmapRuns = new Map<string, { head: string; members: ToolBlock[]; closed: boolean }>();
+	/** Turn heads whose track has appeared at least once: once shown, a track keeps its place instead of blinking. */
+	private readonly roadmapShown = new Set<string>();
 	private todosVersionSeen = -1;
 	private selection: { row: number; slot: number } | undefined;
 	private topCorner = false;
@@ -179,6 +181,7 @@ export class Transcript implements Component, Focusable {
 		this.state = state;
 		this.structure = -1;
 		this.selection = undefined;
+		this.roadmapShown.clear();
 		for (const set of Object.values(this.flipped)) set.clear();
 	}
 
@@ -462,7 +465,11 @@ export class Transcript implements Component, Focusable {
 				if (block.kind === "tool") {
 					const run = this.roadmapRuns.get(block.id);
 					if (run === undefined || run.head !== block.id) continue;
-					const lines = this.renderers.roadmap(run.members, run.closed, area, { ...base, expanded: false, selected: selectedSlot === slots.length });
+					// A turn appears once it has finished; from then on it keeps its line and follows later calls, so
+					// the view never blinks while the same turn keeps working.
+					if (!this.roadmapShown.has(run.head) && !turnFinished(run.members, run.closed)) continue;
+					this.roadmapShown.add(run.head);
+					const lines = this.renderers.roadmap(run.members, area, { ...base, expanded: false, selected: selectedSlot === slots.length });
 					if (lines.length === 0) continue;
 					emit({ key: `roadmap:${block.id}`, block: index, foldable: false, expanded: false }, lines);
 					animated ||= run.members.some(isAnimated);

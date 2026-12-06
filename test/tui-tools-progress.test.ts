@@ -156,10 +156,37 @@ test("a turn the user moved past still leaves a track when a call never ran", ()
 	const transcript = new Transcript(state, defaultRenderers);
 	transcript.setToolsProgress("roadmap");
 	expect(plain(transcript)).toContain("1/2");
-	// 실행 중인 호출이 남은 턴(닫혔더라도)은 여전히 그리지 않는다.
+	// 다음 턴은 아직 실행 중이므로 자기 트랙을 남기지 않고, 앞 턴의 트랙은 그대로 있다.
 	state.data.blocks.push(tool("running", "bash", { command: "sleep 5" }), { kind: "user", id: `u${++ids}`, version: 1, text: "그 다음", at: 0 });
 	const after = plain(transcript);
 	expect(after.match(/1\/2/g) ?? []).toHaveLength(1);
+	expect(after).not.toContain("0/1");
+});
+
+test("a track that has appeared stays on screen while the same turn keeps working", () => {
+	const state = new ChatState();
+	const first = tool("running", "bash", { command: "echo one" });
+	state.data.blocks.push(first);
+	const transcript = new Transcript(state, defaultRenderers);
+	transcript.setToolsProgress("roadmap");
+	// 아직 끝나지 않은 턴은 흔적이 없다.
+	expect(plain(transcript)).toBe("");
+	first.status = "done";
+	first.version++;
+	state.data.dirty.add(first.id);
+	expect(plain(transcript)).toContain("1/1");
+	// 같은 턴에서 다음 호출이 시작돼도 트랙은 사라지지 않고 그 자리에서 갱신된다.
+	const second = tool("running", "bash", { command: "echo two" });
+	state.data.blocks.push(second);
+	state.data.structure++;
+	state.data.dirty.add(second.id);
+	const text = plain(transcript);
+	expect(text).toContain("1/2");
+	expect(text).not.toBe("");
+	second.status = "done";
+	second.version++;
+	state.data.dirty.add(second.id);
+	expect(plain(transcript)).toContain("2/2");
 });
 
 test("a call that finishes updates the roadmap track even when its own row is hidden", () => {
