@@ -63,10 +63,10 @@ test("a call that finishes while the running-only view is up drops out of its ro
 	expect(after).toContain("src/a.ts");
 });
 
-test("roadmap view replaces a run's calls with one progress track and keeps live thoughts", () => {
+test("roadmap view replaces a finished turn's calls with one progress track and keeps live thoughts", () => {
 	const state = new ChatState();
 	state.data.blocks.push(
-		tool("done"), tool("done"), tool("error", "bash", { command: "exit 1" }), tool("running", "bash", { command: "sleep 5" }),
+		tool("done"), tool("done"), tool("error", "bash", { command: "exit 1" }), tool("done", "bash", { command: "sleep 5" }),
 		{ kind: "thinking", id: `t${++ids}`, version: 1, text: "settled", startedAt: 0, endedAt: 1, streaming: false } as never,
 	);
 	const transcript = new Transcript(state, defaultRenderers);
@@ -74,25 +74,32 @@ test("roadmap view replaces a run's calls with one progress track and keeps live
 	const text = plain(transcript);
 	expect(text).not.toContain("pwd");
 	expect(text).not.toContain("settled");
-	expect(text).toContain("2/4");
+	expect(text).toContain("3/4");
 	expect(text).toContain("1 failed");
-	expect(text).toContain("sleep 5");
 });
 
-test("roadmap view shows the plan's track above the active run's track", () => {
+test("a turn that is still working leaves no track at all", () => {
 	const state = new ChatState();
-	state.data.blocks.push(tool("done"), tool("running", "bash", { command: "sleep 5" }));
+	const settled = tool("done");
+	const active = tool("running", "bash", { command: "sleep 5" });
+	state.data.blocks.push(settled, active);
 	state.data.todos = [
 		{ id: "1", content: "read the code", status: "completed" },
 		{ id: "2", content: "add the mode", status: "in_progress" },
-		{ id: "3", content: "test it", status: "pending" },
 	];
 	const transcript = new Transcript(state, defaultRenderers);
 	transcript.setToolsProgress("roadmap");
+	// 진행 중인 턴은 흔적을 남기지 않는다: Todo 트랙도, 단계 요약도, 빈 줄도 없다.
+	expect(plain(transcript)).toBe("");
+	// 마지막 호출이 끝나면 그때 한 줄로 나타난다.
+	active.status = "done";
+	active.version++;
+	state.data.dirty.add(active.id);
 	const text = plain(transcript);
-	expect(text).toContain("1/3");
-	expect(text).toContain("add the mode");
-	expect(text).toContain("1/2");
+	expect(text).toContain("2/2");
+	// Todo 트랙은 그리지 않고, 마지막 단계 요약만 한 번 남는다.
+	expect(text).not.toContain("add the mode");
+	expect(text.match(/sleep 5/g) ?? []).toHaveLength(1);
 });
 
 test("roadmap view collapses long runs to head, ellipsis and tail marks", () => {
@@ -111,14 +118,13 @@ test("roadmap view merges calls separated by prose into one track and never list
 		tool("done", "bash", { command: "echo one" }),
 		{ kind: "agent", id: `a${++ids}`, version: 1, text: "중간 답변", at: 0, streaming: false },
 		tool("done", "bash", { command: "echo two" }),
-		tool("running", "bash", { command: "sleep 5" }),
+		tool("cancelled", "bash", { command: "sleep 5" }),
 	);
 	const transcript = new Transcript(state, defaultRenderers);
 	transcript.setToolsProgress("roadmap");
 	const text = plain(transcript);
 	expect(text).toContain("중간 답변");
 	expect(text).toContain("2/3");
-	expect(text).toContain("sleep 5");
 	// 개별 호출 나열은 없다: 트랙 하나만 도구를 대표한다.
 	expect(text).not.toContain("echo one");
 	expect(text).not.toContain("echo two");
@@ -144,15 +150,21 @@ test("a user prompt starts a new roadmap track", () => {
 test("a call that finishes updates the roadmap track even when its own row is hidden", () => {
 	const state = new ChatState();
 	const first = tool("running", "bash", { command: "echo one" });
-	state.data.blocks.push(first, tool("running", "bash", { command: "sleep 5" }));
+	const second = tool("running", "bash", { command: "sleep 5" });
+	state.data.blocks.push(first, second);
 	const transcript = new Transcript(state, defaultRenderers);
 	transcript.setToolsProgress("roadmap");
-	expect(plain(transcript)).toContain("0/2");
+	expect(plain(transcript)).toBe("");
 	first.status = "done";
 	first.version++;
 	state.data.dirty.add(first.id);
+	// 아직 한 호출이 실행 중이므로 트랙은 여전히 없다.
+	expect(plain(transcript)).toBe("");
+	second.status = "done";
+	second.version++;
+	state.data.dirty.add(second.id);
 	const text = plain(transcript);
-	expect(text).toContain("1/2");
+	expect(text).toContain("2/2");
 	expect(text).not.toContain("echo one");
 });
 
@@ -161,9 +173,8 @@ test("switching back to standard restores every call and the fold modes", () => 
 	state.data.blocks.push(tool("done", "bash", { command: "echo one" }), tool("running", "bash", { command: "sleep 5" }));
 	const transcript = new Transcript(state, defaultRenderers);
 	transcript.setToolsProgress("roadmap");
-	const roadmapped = plain(transcript);
-	expect(roadmapped).toContain("sleep 5");
-	expect(roadmapped).not.toContain("echo one");
+	// 실행 중인 호출이 있는 턴은 트랙을 남기지 않는다.
+	expect(plain(transcript)).toBe("");
 	transcript.setToolsProgress("standard");
 	expect(plain(transcript)).toContain("echo one");
 	expect(plain(transcript)).toContain("sleep 5");
@@ -199,12 +210,12 @@ test("the footer swaps Ctrl+O's hint for the next progress mode outside the stan
 		chat.chat.apply({ type: "run_start", inputs: [] });
 		// The bar keeps six hints in every progress mode: Ctrl+O's fold has no listing to flip while
 		// calls are summarized, so the always-on Ctrl+G hint stands in for it inside 120 columns.
-		expect(footer()).toContain("Ctrl+g:running tools");
+		expect(footer()).toContain("Ctrl+g:Running tools");
 		expect(footer()).not.toContain("Ctrl+o");
 		chat.screen.setToolsProgress("running");
 		expect(footer()).toContain("Ctrl+g:Roadmap");
 		chat.screen.setToolsProgress("roadmap");
-		expect(footer()).toContain("Ctrl+g:all tools");
+		expect(footer()).toContain("Ctrl+g:All tools");
 	} finally {
 		chat.screen.stop();
 	}

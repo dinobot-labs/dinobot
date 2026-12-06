@@ -453,15 +453,18 @@ export class Transcript implements Component, Focusable {
 		};
 		if (!row.chain) emitBlock(row.blocks[0] as number);
 		else if (this.progress === "roadmap") {
-			// One track per turn over every tool call, wherever the chain row sits: the first call of the turn emits the
-			// whole turn's track and every other call (and settled thought) is hidden, so the progress view never
-			// lists individual calls.
+			// One track per finished turn over every tool call, wherever the chain row sits: the first call of the turn
+			// emits the whole turn's track and every other call (and settled thought) is hidden, so the progress view
+			// never lists individual calls. A turn still working emits nothing, so the transcript only carries what
+			// each turn came to.
 			for (const index of row.blocks) {
 				const block = blocks[index] as Block;
 				if (block.kind === "tool") {
 					const run = this.roadmapRuns.get(block.id);
 					if (run === undefined || run.head !== block.id) continue;
-					emit({ key: `roadmap:${block.id}`, block: index, foldable: false, expanded: false }, this.renderers.roadmap(run.members, this.state.data.todos, area, { ...base, expanded: false, selected: selectedSlot === slots.length }));
+					const lines = this.renderers.roadmap(run.members, area, { ...base, expanded: false, selected: selectedSlot === slots.length });
+					if (lines.length === 0) continue;
+					emit({ key: `roadmap:${block.id}`, block: index, foldable: false, expanded: false }, lines);
 					animated ||= run.members.some(isAnimated);
 					continue;
 				}
@@ -1410,7 +1413,7 @@ export class Screen {
 		// The progress hint names what Ctrl+G lands on next; it always shows (the input bar's own footer),
 		// and in the transcript modes it stands in for Ctrl+O's fold, which has nothing to fold while
 		// calls are hidden or summarized.
-		const progress: FooterHint = ["Ctrl+g", this.progressMode === "standard" ? "running tools" : this.progressMode === "running" ? "Roadmap" : "all tools"];
+		const progress: FooterHint = ["Ctrl+g", this.progressMode === "standard" ? "Running tools" : this.progressMode === "running" ? "Roadmap" : "All tools"];
 		// In the standard list Ctrl+O and Ctrl+G are both on offer; keeping the bar's hint count at six
 		// keeps the whole row inside 120 columns (a seventh hint would be dropped by renderFooter).
 		const toolHints: FooterHint[] = [progress];
