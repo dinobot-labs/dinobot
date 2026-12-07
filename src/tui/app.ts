@@ -284,6 +284,7 @@ export class ChatApp {
 		setIconSet(resolveIconSet(preferences));
 		setTheme(chooseTheme(preferences).theme);
 		this.screen.setToolsExpanded(preferences.toolsExpanded);
+		this.screen.setToolsProgress(preferences.toolsProgress ?? "standard");
 		this.screen.prompt.onChange = () => this.syncAttachments();
 		this.screen.prompt.menu = new SlashMenu({ commands: () => this.commands(), arguments: (name) => this.argumentsOf(name), files: () => listWorkspaceEntries(process.cwd()) }, () => this.screen.requestRender());
 	}
@@ -364,6 +365,15 @@ export class ChatApp {
 			screen.toggleView("tools");
 			try {
 				this.preferences.save({ ...this.preferences.load(), toolsExpanded: screen.toolsExpanded });
+			} catch (error) {
+				this.state.notice(`Tool display changed for this session, but could not save preferences: ${error instanceof Error ? error.message : String(error)}`, "error");
+			}
+			return { consume: true };
+		}
+		if (matchesKey(data, "ctrl+g")) {
+			screen.cycleToolsProgress();
+			try {
+				this.preferences.save({ ...this.preferences.load(), toolsProgress: screen.toolsProgress });
 			} catch (error) {
 				this.state.notice(`Tool display changed for this session, but could not save preferences: ${error instanceof Error ? error.message : String(error)}`, "error");
 			}

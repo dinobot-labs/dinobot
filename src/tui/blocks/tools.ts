@@ -440,6 +440,11 @@ function renderCollapsed(block: ToolBlock, width: number, ctx: RenderContext): s
 	return `${indent}${badge}  ${bulletStyle(block, ctx)(marker)} ${header}`;
 }
 
+/** One collapsed summary line whatever the tool is; the running-only progress view keeps every visible call to one row. */
+export function renderToolLine(block: ToolBlock, width: number, ctx: RenderContext): string[] {
+	return [renderCollapsed(block, width, ctx)];
+}
+
 function renderExpanded(block: ToolBlock, width: number, ctx: RenderContext): string[] {
 	const kind = toolKind(block.name);
 	const headingPrefix = `${statusBadge(block, ctx)}  ${bulletStyle(block, ctx)(toolIcon(block.name))} `;
