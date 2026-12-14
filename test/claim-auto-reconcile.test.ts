@@ -6,10 +6,11 @@ import { tmpdir } from "node:os";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { observeNativeProcessQuiescence } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openBot, type Bot } from "../src/core/bot.ts";
-import { NativeProvenanceDoc, unfenceSettledTx } from "../src/core/claim-cleanup.ts";
-import { AUTO_RECONCILE_ACTOR, ClaimReconcileAuditDoc } from "../src/core/claim-reconcile.ts";
+import { NativeProvenanceDoc, OwnerClaimsDoc, unfenceSettledTx, type NativeCall } from "../src/core/claim-cleanup.ts";
+import { AUTO_RECONCILE_ACTOR, autoReconcile, ClaimReconcileAuditDoc, reconcileQuarantine } from "../src/core/claim-reconcile.ts";
 import { acquire, type Claim, ClaimsDoc, type ClaimsState, claimOnce, FENCE_RECHECK_MS, overlaps, release, unfence } from "../src/core/claims.ts";
 
 /**
@@ -182,11 +183,151 @@ test("work_release reconciles its own proven-quiescent fence immediately", () =>
 	await ready();
 	expect((await claims(bot)).find(c => c.key === "owned:self")!.quarantined).toBe(NATIVE);
 	await release();
+	// The fixture waits for one PID to exit. Confirm the entire recorded process tree is quiescent.
+	const holder = await bot.conversation("test", "holder", context);
+	const provenance = await bot.harness.snapshot(NativeProvenanceDoc, holder.id, context);
+	const started = provenance?.calls.find(call => call.kind === "process")?.processes?.find(event => event.phase === "started");
+	if (!started) throw Error("fixture needs a recorded process identity");
+	const deadline = Date.now() + 5_000;
+	let observation = await observeNativeProcessQuiescence(started);
+	while (observation.state !== "quiescent" && Date.now() < deadline) {
+		await Bun.sleep(20);
+		observation = await observeNativeProcessQuiescence(started);
+	}
+	expect(observation).toMatchObject({ state: "quiescent" });
 	const text = await run("holder", [["work_release", { key: "owned:self" }]]);
 	expect(text).toContain("Released owned:self");
 	expect(await claims(bot)).toEqual([]);
 	expect((await bot.harness.snapshot(ClaimReconcileAuditDoc, context))!.entries[0]).toMatchObject({ actor: AUTO_RECONCILE_ACTOR });
 })), 60_000);
+
+function historicalClaim(token: number, quarantined = NATIVE): Claim {
+	return { key: "repo:auto-" + token, holder: "fixture:holder", token, intent: "fixture", acquiredAt: 1, expiresAt: 2, quarantined };
+}
+
+function recordedCall(taskId: string, nonce: string, tokens: Claim[], acquiredTokens: Claim[] = []): NativeCall {
+	return {
+		taskId, kind: "process", tokens, acquiredTokens, phase: "unknown",
+		processes: [
+			{ phase: "admitted", nonce, pid: null, startTime: null, controlled: false },
+			{ phase: "started", nonce, pid: 42, startTime: "fixture", controlled: false },
+		],
+	};
+}
+
+test("automatic discovery is read-only and follows owned and acquired tokens across journal pages", () => withBot(async bot => {
+	const owner = await bot.conversation("test", "owner", context);
+	const unrelated = await bot.conversation("test", "unrelated", context);
+	// Put the other claim's historical snapshot and the linking call on different pages.
+	await bot.harness.commit(async tx => {
+		for (let i = 0; i < 40; i++) await tx.createConversation({ ownership: { kind: "ownerless" } });
+	}, context);
+	const link = await bot.conversation("test", "link", context);
+	const nonNative = "UNKNOWN managed effect intent";
+	const seed = historicalClaim(10, nonNative);
+	const sibling = historicalClaim(11);
+	await bot.harness.commit(async tx => {
+		(await tx.doc(ClaimsDoc)).claims.push(seed, sibling);
+		(await tx.doc(OwnerClaimsDoc, owner.id)).claims.push({ claim: seed, runId: "r", nodeId: "n", runnerId: "fixture", attempt: 1 });
+		(await tx.doc(NativeProvenanceDoc, owner.id)).calls.push({ taskId: "old", kind: "process", tokens: [{ ...sibling, quarantined: nonNative }], phase: "settled" });
+		(await tx.doc(NativeProvenanceDoc, link.id)).calls.push(recordedCall("999911", "linked", [sibling], [seed]));
+		(await tx.doc(NativeProvenanceDoc, unrelated.id)).calls.push(recordedCall("999912", "unrelated", [{ ...seed, holder: "fixture:other-holder" }]));
+	}, context);
+	expect(await bot.harness.snapshot(OwnerClaimsDoc, link.id, context)).toBeUndefined();
+
+	const observations: string[] = [];
+	const result = await autoReconcile(bot.harness, [seed], "automated release", context, async started => {
+		observations.push((started as { nonce: string }).nonce);
+		return { state: "quiescent", evidence: "fixture" };
+	});
+	expect(result).toEqual({
+		released: [], unfenced: [],
+		blockers: [
+			'token 10: token 11 was earlier quarantined by "' + nonNative + '"',
+			"token 10: task 999911: task 999911 was not found",
+		],
+	});
+	expect(observations).toEqual(["linked"]);
+	expect(await bot.harness.snapshot(OwnerClaimsDoc, link.id, context)).toBeUndefined();
+	expect(await claims(bot)).toEqual([seed, sibling]);
+}), 30_000);
+
+test("automatic discovery leaves release authority with the fresh exact closure and CAS", () => withBot(async (bot, _dir, run) => {
+	await run("terminal", []);
+	const conversation = await bot.conversation("test", "terminal", context);
+	const other = await bot.conversation("test", "new-link", context);
+	const seed = historicalClaim(20);
+	const sibling = historicalClaim(21);
+	const taskId = await bot.harness.commit(async tx => {
+		const tasks = await tx.scanTasks({ conversationId: conversation.id }, 100);
+		const terminal = tasks.items.find(task => task.state.status === "terminal");
+		if (!terminal) throw Error("fixture needs a completed task");
+		(await tx.doc(ClaimsDoc)).claims.push(seed, sibling);
+		(await tx.doc(NativeProvenanceDoc, conversation.id)).calls.push(recordedCall(String(terminal.id), "original", [seed]));
+		return String(terminal.id);
+	}, context);
+	let observations = 0;
+	const refused = await autoReconcile(bot.harness, [seed], "before concurrent link", context, async () => {
+		// Change the exact closure during authoritative evidence gathering, after discovery and before CAS.
+		if (++observations === 2) await bot.harness.commit(async tx => {
+			(await tx.doc(NativeProvenanceDoc, other.id)).calls.push(recordedCall(taskId, "new", [sibling], [seed]));
+		}, context);
+		return { state: "quiescent", evidence: "fixture" };
+	});
+	expect(refused).toEqual({ released: [], unfenced: [], blockers: ["token 20: claims or native journal changed after the evidence was gathered; inspect and retry"] });
+	expect(await claims(bot)).toEqual([seed, sibling]);
+	expect(await bot.harness.snapshot(ClaimReconcileAuditDoc, context)).toBeUndefined();
+
+	const granted = await autoReconcile(bot.harness, [seed], "after concurrent link", context, async () => ({ state: "quiescent", evidence: "fixture" }));
+	expect(granted).toEqual({ released: [seed, sibling], unfenced: [], blockers: [] });
+	expect(await claims(bot)).toEqual([]);
+	expect((await bot.harness.snapshot(ClaimReconcileAuditDoc, context))?.entries).toHaveLength(1);
+}), 30_000);
+
+test("automatic discovery refuses a token disconnected from its original seed", () => withBot(async (bot, _dir, run) => {
+	const seed = historicalClaim(30);
+	const sibling = historicalClaim(31);
+	const histories = [
+		{ name: "seed", tokens: [seed] },
+		{ name: "bridge", tokens: [seed, sibling] },
+		{ name: "sibling", tokens: [sibling] },
+	];
+	for (const { name } of histories) await run(name, []);
+	const recorded = await Promise.all(histories.map(async entry => ({ ...entry, id: (await bot.conversation("test", entry.name, context)).id })));
+	const bridge = recorded.find(entry => entry.name === "bridge")!;
+	await bot.harness.commit(async tx => {
+		(await tx.doc(ClaimsDoc)).claims.push(seed, sibling);
+		for (const { name, id, tokens } of recorded) {
+			const terminal = (await tx.scanTasks({ conversationId: id }, 100)).items.find(task => task.state.status === "terminal");
+			if (!terminal) throw Error("fixture needs a completed task");
+			(await tx.doc(NativeProvenanceDoc, id)).calls.push(recordedCall(String(terminal.id), name, tokens));
+		}
+	}, context);
+	const proof = { state: "quiescent", evidence: "fixture" } as const;
+	const result = await autoReconcile(bot.harness, [seed], "during concurrent settlement", context, async event => {
+		if ((event as { nonce: string }).nonce === "bridge") await bot.harness.commit(async tx => {
+			// Only the connecting call settles. Each claim still has its own separate UNKNOWN call.
+			(await tx.doc(NativeProvenanceDoc, bridge.id)).calls[0]!.phase = "settled";
+		}, context);
+		return proof;
+	});
+	expect(result).toEqual({
+		released: [], unfenced: [],
+		blockers: ["token 30: the quarantine closure differs from the requested tokens; name exactly the required set"],
+	});
+	expect(await claims(bot)).toEqual([seed, sibling]);
+	expect(await bot.harness.snapshot(ClaimReconcileAuditDoc, context)).toBeUndefined();
+
+	// An operator may still explicitly request both independent closures.
+	const manual = await reconcileQuarantine(bot.harness, { tokens: [seed, sibling], actor: "fixture", note: "check manual scope" }, context,
+		async () => ({ state: "alive", evidence: "fixture" }));
+	expect(manual).toMatchObject({ status: "refused", error: "not_proven_quiescent", required: [
+		{ key: seed.key, holder: seed.holder, token: seed.token },
+		{ key: sibling.key, holder: sibling.holder, token: sibling.token },
+	] });
+	expect(await autoReconcile(bot.harness, [seed], "retry exact seed", context, async () => proof)).toEqual({ released: [seed], unfenced: [], blockers: [] });
+	expect(await claims(bot)).toEqual([sibling]);
+}), 30_000);
 
 test("parallel native calls of one holder: the fence ends exactly when the last of them settles", () => withBot(async (bot) => {
 	// Real transactions over the real journal; the two calls model concurrently admitted bash calls. The second call's
