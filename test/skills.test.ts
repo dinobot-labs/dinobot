@@ -68,7 +68,7 @@ describe("skills plugin", () => {
 		const [skills] = await withDefaultSkills([]);
 		expect(skills).toBeDefined();
 		expect(await withDefaultSkills([skills!])).toEqual([skills!]);
-		expect(skills!.catalog?.map((skill) => skill.name)).toEqual(["programming", "optimization", "debugging", "clarification", "research", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]);
+		expect(skills!.catalog?.map((skill) => skill.name)).toEqual(["programming", "optimization", "debugging", "clarification", "research", "delivery", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]);
 		expect(skills!.tools).toEqual([]);
 		for (const source of skills!.skillPackages!) if (source.name !== "dinobot" && source.name !== "writing" && source.name !== "frontend-craft" && source.name !== "explanation" && source.name !== "slack-setup") expect(source.files).toEqual({});
 		// The self guide is a hub: every reference it routes to ships as a companion file, and nothing unrouted ships.
@@ -121,11 +121,13 @@ describe("skills plugin", () => {
 		expect(slack.body).toContain('allowedChannelIds: ["*"]');
 		expect(slack.body).toContain("/v1/daemon");
 		expect(skills!.skillPackages!.find((skill) => skill.name === "dinobot")!.body).toContain("`slack-setup`");
-		for (const name of ["optimization", "debugging"]) {
+		// optimization, debugging and clarification are the owner's own general workflows, shipped in full.
+		const expected: Record<string, string> = { optimization: "Capture a baseline", debugging: "## Gates for a root-cause fix", clarification: "## Ambiguity units" };
+		for (const [name, marker] of Object.entries(expected)) {
 			const body = skills!.skillPackages!.find((skill) => skill.name === name)!.body;
-			expect(body).toContain("## Workflow");
+			expect(body).toContain(marker);
 			expect(body).not.toContain("engineering-discipline");
-			expect(body).toContain(name === "optimization" ? "test/tui-perf.test.ts" : "temporary storage");
+			expect(body).not.toContain("license: unspecified");
 		}
 		const programming = skills!.skillPackages!.find((skill) => skill.name === "programming")!.body;
 		expect(programming).not.toContain("137dead9137f39aa54b9ed87803a7f26324eedaf");
@@ -135,7 +137,7 @@ describe("skills plugin", () => {
 		expect(programming).not.toContain("## Workflow");
 	});
 
-	test.each(["programming", "optimization", "debugging", "clarification", "research", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"])("rejects external replacement of %s", async (name) => {
+	test.each(["programming", "optimization", "debugging", "clarification", "research", "delivery", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"])("rejects external replacement of %s", async (name) => {
 		dir = await mkdtemp(join(tmpdir(), "dinobot-skills-"));
 		await writeSkill(dir, name, `name: ${name}\ndescription: replacement`);
 		const result = await loadPlugin(skillsPlugin, { dirs: [dir] });
@@ -154,7 +156,7 @@ describe("skills plugin", () => {
 			toolMode, plugins: [], workspaceRoot: dir,
 		}, context);
 		try {
-			for (const [name, heading] of [["programming", "## Closed change set"], ["optimization", "## Workflow"], ["debugging", "## Workflow"], ["research", "## Research contract"], ["dinobot", "## Ground rules"]] as const) {
+			for (const [name, heading] of [["programming", "## Closed change set"], ["optimization", "## Workflow"], ["debugging", "## Workflow"], ["research", "## Research contract"], ["delivery", "## Evidence boundaries"], ["dinobot", "## Ground rules"]] as const) {
 				faux.setResponses([
 					(request) => {
 						const system = JSON.stringify(request.messages.filter((message) => message.role === "system"));
@@ -185,7 +187,7 @@ describe("skills plugin", () => {
 		const modulePath = join(import.meta.dir, "..", "src", "plugins", "skills", "index.ts");
 		await writeFile(entry, `import { withDefaultSkills } from ${JSON.stringify(modulePath)};
 const [plugin] = await withDefaultSkills([]);
-for (const name of ["programming", "optimization", "debugging", "clarification", "research", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]) {
+for (const name of ["programming", "optimization", "debugging", "clarification", "research", "delivery", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]) {
  console.log(plugin.skillPackages.find(t => t.name === name).body);
 }
 console.log(plugin.skillPackages.find(t => t.name === "dinobot").files["references/models.md"]);`);

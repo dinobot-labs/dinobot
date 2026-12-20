@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { channelCatalog } from "../src/channels/index.ts";
 import { type Catalogs, type Manifest, ManifestError, parseManifest } from "../src/manifest.ts";
 import { definePlugin, loadPlugin } from "../src/plugins/types.ts";
@@ -67,6 +67,25 @@ test("research readiness profile preserves both stages and rejects editable eval
 	]) expect((await problems({ ...manifest(), research: { codeProfiles: { ready: { ...profile, readiness } } } })).length).toBeGreaterThan(0);
 });
 
+test("owner project aliases survive YAML serialization and reject unsafe mappings at boot", async () => {
+	const { resolve } = await import("node:path");
+	const projectAliases = [{ path: resolve("moved"), identity: resolve("historical") }];
+	const raw = { ...manifest(), memory: { projectAliases } };
+	const serialized = Bun.YAML.stringify(raw);
+	expect((await parseManifest(Bun.YAML.parse(serialized), catalogs)).memory.projectAliases).toEqual(projectAliases);
+	for (const descendants of [true, false]) {
+		const aliases = [{ ...projectAliases[0]!, descendants }];
+		const yaml = Bun.YAML.stringify({ ...manifest(), memory: { projectAliases: aliases } });
+		expect((await parseManifest(Bun.YAML.parse(yaml), catalogs)).memory.projectAliases).toEqual(aliases);
+	}
+	for (const aliases of [
+		[{ ...projectAliases[0]!, descendants: "true" }],
+		[{ path: "relative", identity: resolve("historical") }],
+		[{ path: resolve("moved"), identity: resolve("moved") }],
+		[{ ...projectAliases[0], arbitrary: true }],
+	]) expect(await problems({ ...manifest(), memory: { projectAliases: aliases } })).toContainEqual(expect.stringContaining("projectAliases"));
+});
+
 test("workspaceRoot is optional and preserves an explicit execution directory", async () => {
 	expect((await parseManifest(manifest({ bot: { workspaceRoot: "/work/project" } }), catalogs)).workspaceRoot).toBe("/work/project");
 	expect((await parseManifest(manifest(), catalogs)).workspaceRoot).toBeUndefined();
@@ -117,7 +136,7 @@ describe("customer manifest", () => {
 		expect(parsed.toolMode).toBe("codemode-only");
 		expect(parsed.channels.map((channel) => channel.name)).toEqual(["http"]);
 		expect(parsed.plugins.map((plugin) => plugin.tools.map((tool) => tool.name))).toEqual([["jira_search"], []]);
-		expect(parsed.plugins[1]!.skillPackages?.map((skill) => skill.name)).toEqual(["programming", "optimization", "debugging", "clarification", "research", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]);
+		expect(parsed.plugins[1]!.skillPackages?.map((skill) => skill.name)).toEqual(["programming", "optimization", "debugging", "clarification", "research", "delivery", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]);
 	});
 
 	test("a disabled bot needs no channels", async () => {
@@ -131,7 +150,7 @@ describe("customer manifest", () => {
 			plugins: (await import("../src/plugins/index.ts")).pluginCatalog,
 		});
 		expect(parsed.plugins.map((plugin) => plugin.id)).toEqual(["image_gen", "web", "skills"]);
-		expect(parsed.plugins[2]!.catalog?.map((skill) => skill.name)).toEqual(["programming", "optimization", "debugging", "clarification", "research", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]);
+		expect(parsed.plugins[2]!.catalog?.map((skill) => skill.name)).toEqual(["programming", "optimization", "debugging", "clarification", "research", "delivery", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]);
 	});
 
 	test("reports every problem at once", async () => {
@@ -154,11 +173,11 @@ describe("customer manifest", () => {
 
 	test("disables known commands and rejects unknown names", async () => {
 		expect((await parseManifest(manifest(), catalogs)).commands).toEqual({ disabled: [] });
-		expect((await parseManifest(manifest({ commands: { disabled: ["login", "logout"] } }), catalogs)).commands).toEqual({
-			disabled: ["login", "logout"],
+		expect((await parseManifest(manifest({ commands: { disabled: ["login", "logout", "slack"] } }), catalogs)).commands).toEqual({
+			disabled: ["login", "logout", "slack"],
 		});
 		expect(await problems(manifest({ commands: { disabled: ["login", "lgout"] } }))).toEqual([
-			'commands.disabled: unknown command "lgout" (available: accounts, fast, help, login, logout, model, plugins, reasoning, report, search, sessions, setup, skills)',
+			'commands.disabled: unknown command "lgout" (available: accounts, fast, help, login, logout, model, plugins, reasoning, report, search, sessions, setup, skills, slack)',
 		]);
 	});
 

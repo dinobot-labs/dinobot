@@ -9,14 +9,21 @@ import { telegramChannel } from "../src/channels/telegram.ts";
 import { createTelegramForwarder } from "../src/cli/telegram-run.ts";
 import { channelHandler } from "../src/core/channel-handler.ts";
 import { context, forbiddenCommands, openLocalBot } from "./fixtures/channel-e2e-child.ts";
+import { TelegramLongPoll } from "./fixtures/telegram-long-poll.ts";
 
 // ADR 0048 UNIT1 + UNIT2 end to end on real local boundaries: Telegram long polling against a local REST double, the
 // durable SQLite inbox, the topic scheduler, the shared API gate with the PRODUCTION policy, the loopback forwarder
 // speaking NDJSON to the real HTTP core channel, channelHandler, a SQLite-backed bot and the faux model. Only the remote
 // Telegram service and the model provider are fakes. Ordering is decided by barriers keyed to message content.
-async function until(predicate: () => boolean, label: string, ms = 10000) {
+async function until(predicate: () => boolean, label: string, ms = 10000, diagnostics?: () => unknown) {
 	const end = Date.now() + ms;
-	while (!predicate()) { if (Date.now() >= end) throw new Error("Timed out: " + label); await Bun.sleep(10); }
+	while (!predicate()) {
+		if (Date.now() >= end) {
+			if (diagnostics) console.error("telegram fixture timeout", JSON.stringify(diagnostics()));
+			throw new Error("Timed out: " + label);
+		}
+		await Bun.sleep(10);
+	}
 }
 type Call = { method: string; body: any; at: number };
 function event(id: number, text: string, topic: number) {
@@ -26,7 +33,7 @@ function event(id: number, text: string, topic: number) {
 test("forwarder/NDJSON: slow topic A is held in the model while fast topic B is answered; A's follow-up waits behind A; the gate spaces every chat write", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "telegram-topic-concurrency-"));
 	const calls: Call[] = [];
-	const pending: unknown[] = [];
+	const pending = new TelegramLongPoll<ReturnType<typeof event>>();
 	let messageId = 0;
 	let releaseBAck!: () => void;
 	const bAck = new Promise<void>(resolve => { releaseBAck = resolve; });
@@ -37,7 +44,7 @@ test("forwarder/NDJSON: slow topic A is held in the model while fast topic B is 
 		// Observing the request is not an ACK: keep B in sending until the test releases its response.
 		if (method === "sendMessage" && body.text === "FAST_B_REPLY") await bAck;
 		if (method === "getWebhookInfo") return Response.json({ ok: true, result: { url: "" } });
-		if (method === "getUpdates") return Response.json({ ok: true, result: pending.splice(0).filter((u: any) => u.update_id >= body.offset) });
+		if (method === "getUpdates") return Response.json({ ok: true, result: await pending.poll(body.offset, body.timeout, request.signal) });
 		return Response.json({ ok: true, result: method === "sendMessage" ? { message_id: ++messageId } : true });
 	} });
 	const tokenFile = join(dir, "bot.token");
@@ -83,7 +90,10 @@ test("forwarder/NDJSON: slow topic A is held in the model while fast topic B is 
 		expect(channel.health()).toMatchObject({ processing: 1, queued: 1, done: 1, dead: 0 });
 		expect(calls.some(c => c.method === "sendMessage" && /SLOW_A/.test(c.body.text))).toBe(false);
 		// Held past the reporter's first tick, so A's typing indicator must pass the gate while A is in the model.
-		await until(() => calls.some(c => c.method === "sendChatAction" && c.body.message_thread_id === 10), "typing for held A");
+		await until(() => calls.some(c => c.method === "sendChatAction" && c.body.message_thread_id === 10), "typing for held A", 10000, () => ({
+			health: channel.health(), modelStarts, callCount: calls.length,
+			calls: calls.slice(-32).map(c => ({ method: c.method, topic: c.body.message_thread_id, elapsedMs: c.at - calls[0]!.at })),
+		}));
 		expect(modelStarts).toEqual(["SLOW_A", "FAST_B"]);
 		releaseA();
 		await until(() => channel.health().done === 3, "A and its follow-up drain");
@@ -102,6 +112,7 @@ test("forwarder/NDJSON: slow topic A is held in the model while fast topic B is 
 		globalThis.fetch = realFetch;
 		releaseBAck();
 		releaseA();
+		pending.close();
 		await channel.stop(); await http.stop(); await bot.close(context); await remote.stop(true);
 	}
 	try {

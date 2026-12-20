@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { AgentEvent } from "@earendil-works/pi-durable";
+import type { AgentEvent } from "../src/core/ui-contract.ts";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { httpChannel } from "../src/channels/http.ts";
 import { failureNotice } from "../src/channels/messaging.ts";
@@ -454,11 +454,11 @@ describe("agent events to progress", () => {
 		const ev = (event: unknown) => event as AgentEvent;
 		map([
 			ev({ type: "tool_execution_start", toolCallId: "c1", toolName: "write", args: { path: "a.txt", content: "SECRET=1" } }),
-			ev({ type: "tool_execution_end", toolCallId: "c1", toolName: "write", entry: { model: [{ role: "toolResult", isError: false }] } }),
+			ev({ type: "tool_execution_end", toolCallId: "c1", toolName: "write", entry: { model: [{ role: "toolResult", toolCallId: "c1", isError: false }] } }),
 			ev({ type: "tool_execution_start", toolCallId: "c2", toolName: "codemode", args: { code: "await tools.bash({command:'cat .env'})" } }),
 			ev({ type: "tool_execution_update", toolCallId: "c2", toolName: "codemode", details: { codemodeCalls: [{ id: 1, name: "bash", status: "running" }] } }),
 			ev({ type: "tool_execution_update", toolCallId: "c2", toolName: "codemode", details: { codemodeCalls: [{ id: 1, name: "bash", status: "done" }, { id: 2, name: "todo_write", status: "running" }], todos: [{ content: "a", status: "completed" }, { content: "b", status: "in_progress" }, { content: "c", status: "cancelled" }] } }),
-			ev({ type: "tool_execution_end", toolCallId: "c2", toolName: "codemode", entry: { model: [{ role: "toolResult", isError: true, details: { codemodeCalls: [{ id: 1, name: "bash", status: "done" }, { id: 2, name: "todo_write", status: "failed" }] } }] } }),
+			ev({ type: "tool_execution_end", toolCallId: "c2", toolName: "codemode", entry: { model: [{ role: "toolResult", toolCallId: "c2", isError: true, details: { codemodeCalls: [{ id: 1, name: "bash", status: "done" }, { id: 2, name: "todo_write", status: "failed" }] } }] } }),
 			ev({ type: "auto_retry_start", attempt: 2, at: 0, errorMessage: "429" }),
 			ev({ type: "message_update", usage: {}, changes: [{ type: "thinking_start", contentIndex: 0, block: {} }] }),
 		]);
@@ -503,7 +503,7 @@ describe("agent events to progress", () => {
 				const calls = Array.from({ length: Math.floor(random() * 4) }, (_, id) => ({ id, name: "bash", status: STATUSES[Math.floor(random() * STATUSES.length)] }));
 				if (random() < 0.15) {
 					endedCells.add(cell);
-					map([ev({ type: "tool_execution_end", toolCallId: cell, toolName: "codemode", entry: { model: [{ details: { codemodeCalls: calls } }] } })]);
+					map([ev({ type: "tool_execution_end", toolCallId: cell, toolName: "codemode", entry: { model: [{ role: "toolResult", toolCallId: cell, isError: true, details: { codemodeCalls: calls } }] } })]);
 				} else map([ev({ type: "tool_execution_update", toolCallId: cell, toolName: "codemode", details: { codemodeCalls: calls } })]);
 				const starts = new Map<string, number>();
 				const ends = new Map<string, number>();
@@ -527,7 +527,7 @@ describe("agent events to progress", () => {
 		map([
 			ev({ type: "tool_execution_start", toolCallId: "c9", toolName: "codemode", args: {} }),
 			ev({ type: "tool_execution_update", toolCallId: "c9", toolName: "codemode", details: { codemodeCalls: [{ id: 1, name: "bash", status: "running" }] } }),
-			ev({ type: "tool_execution_end", toolCallId: "c9", toolName: "codemode", entry: { model: [{ isError: true, details: { codemodeCalls: [{ id: 1, name: "bash", status: "running" }] } }] } }),
+			ev({ type: "tool_execution_end", toolCallId: "c9", toolName: "codemode", entry: { model: [{ role: "toolResult", toolCallId: "c9", isError: true, details: { codemodeCalls: [{ id: 1, name: "bash", status: "running" }] } }] } }),
 			ev({ type: "tool_execution_update", toolCallId: "c9", toolName: "codemode", details: { codemodeCalls: [{ id: 2, name: "read", status: "running" }] } }),
 		]);
 		let state = initialProgress(0);
@@ -559,6 +559,8 @@ describe("core and sidecar transport", () => {
 		models.setProvider(faux.provider);
 		faux.setResponses([
 			fauxAssistantMessage(fauxToolCall("todo_write", { todos: [{ id: "1", content: "check", status: "in_progress" }] }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+			// No tool progress on reconciliation: the hook yields with the TODO still unfinished.
 			fauxAssistantMessage("done"),
 		]);
 		bot = await openBot(
@@ -625,7 +627,7 @@ describe("core and sidecar transport", () => {
 });
 
 describe("telegram channel integration", () => {
-	type Recorded = { method: string; body: Record<string, unknown> };
+	type Recorded = { method: string; body: Record<string, unknown>; at: number };
 	async function run(handler: (m: InboundMessage, s?: AbortSignal, p?: (e: ProgressEvent) => void) => Promise<BotReply>) {
 		dir = await mkdtemp(join(tmpdir(), "dinobot-tgprogress-"));
 		const recorded: Recorded[] = [];
@@ -638,10 +640,10 @@ describe("telegram channel integration", () => {
 				const body = (await request.json()) as Record<string, unknown>;
 				if (method === "setMyCommands") {
 					expect(request.method).toBe("POST");
-					menus.push({ method, body });
+					menus.push({ method, body, at: Date.now() });
 					return Response.json({ ok: true, result: true });
 				}
-				recorded.push({ method, body });
+				recorded.push({ method, body, at: Date.now() });
 				return Response.json({ ok: true, result: method === "sendMessage" ? { message_id: recorded.length } : true });
 			},
 		});
@@ -658,7 +660,7 @@ describe("telegram channel integration", () => {
 		const until = async (check: () => boolean) => {
 			for (let i = 0; i < 600 && !check(); i++) await Bun.sleep(10);
 		};
-		return { recorded, menus, until, stop: async () => { await channel.stop(); await api.stop(true); } };
+		return { recorded, menus, until, health: () => channel.health(), stop: async () => { await channel.stop(); await api.stop(true); } };
 	}
 
 	test("status message, then its final edit, then the answer, all in the topic", async () => {
@@ -690,12 +692,18 @@ describe("telegram channel integration", () => {
 			await Bun.sleep(1_200);
 			throw Object.assign(new Error("gone"), { name: "CoreUnresponsive" });
 		});
+		// Emit bounded local-fixture state before Bun's unchanged 5 s test deadline. No request bodies or credentials.
+		const diagnostic = setTimeout(() => console.error("telegram failed-turn fixture still pending", JSON.stringify({
+			health: t.health(), callCount: t.recorded.length,
+			calls: t.recorded.slice(-32).map(r => ({ method: r.method, topic: r.body.message_thread_id, elapsedMs: r.at - t.recorded[0]!.at })),
+		})), 4200);
 		try {
 			await t.until(() => t.recorded.filter((r) => r.method === "sendMessage").length === 2);
 			const writes = t.recorded.filter((r) => r.method !== "sendChatAction");
 			expect(String(writes.find((r) => r.method === "editMessageText")!.body.text)).toStartWith("⚠️ 중단");
 			expect(writes.at(-1)!.body.text).toBe(failureNotice("core 응답 없음"));
 		} finally {
+			clearTimeout(diagnostic);
 			await t.stop();
 		}
 	});

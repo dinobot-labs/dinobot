@@ -1,3 +1,4 @@
+import { checkpointEvery256 } from "./document-policy.ts";
 import type { Context } from "@earendil-works/chord";
 import type { Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { AgentDoc, configure, defineDoc, InboxDoc, LiveDoc, ProviderDoc, type Conversation, type ConversationId, type DocumentReader, type Harness, type ModelRef, type Tx } from "@earendil-works/pi-durable";
@@ -8,7 +9,7 @@ import { hasPendingQueueTransferIn, withConversationAdmission } from "./queue.ts
 import { reasoningState, type ReasoningState } from "./reasoning.ts";
 
 /** Session-wide index from channel thread keys to durable conversations. */
-const ThreadIndex = defineDoc<{ threads: Record<string, number> }>({
+const ThreadIndex = defineDoc<{ threads: Record<string, number> }>({ checkpointWhen: checkpointEvery256,
 	kind: "dinobot.threads",
 	version: 1,
 	scope: "session",
@@ -27,7 +28,7 @@ const ThreadArchive = defineDoc<{
 	archived: Record<string, ArchiveRecord>;
 	lineage: Record<string, number[]>;
 	requests: Record<string, string>;
-}>({
+}>({ checkpointWhen: checkpointEvery256,
 	kind: "dinobot.thread-archive",
 	version: 1,
 	scope: "session",
@@ -35,21 +36,21 @@ const ThreadArchive = defineDoc<{
 });
 
 /** Marks the one-time removal of empty threads as done for this store. */
-const ThreadPrune = defineDoc<{ done: boolean }>({
+const ThreadPrune = defineDoc<{ done: boolean }>({ checkpointWhen: checkpointEvery256,
 	kind: "dinobot.thread-prune",
 	version: 1,
 	scope: "session",
 	initial: () => ({ done: false }),
 });
 
-const ModelPreference = defineDoc<{ model: ModelRef | null }>({
+const ModelPreference = defineDoc<{ model: ModelRef | null }>({ checkpointWhen: checkpointEvery256,
 	kind: "dinobot.model-preference",
 	version: 1,
 	scope: "session",
 	initial: () => ({ model: null }),
 });
 
-const ReasoningPreference = defineDoc<{ thinkingLevel: ModelThinkingLevel | null }>({
+const ReasoningPreference = defineDoc<{ thinkingLevel: ModelThinkingLevel | null }>({ checkpointWhen: checkpointEvery256,
 	kind: "dinobot.reasoning-preference",
 	version: 1,
 	scope: "session",
@@ -267,6 +268,20 @@ export async function conversationChannel(
 		return colon > 0 ? key.slice(0, colon) : undefined;
 	}
 	return undefined;
+}
+
+/** Fail closed for shared channels, malformed/archived bindings, and unbound subagents.
+ * Slack admission constructs this key only after transport, app, team and sender validation. */
+export async function conversationSlackPrincipal(reader: Pick<DocumentReader, "snapshot">, conversationId: ConversationId, context: Context): Promise<{appId:string;teamId:string;channelId:string;userId:string} | undefined> {
+ const root = await rootConversation(reader, conversationId, context);
+ if (root === undefined) return undefined;
+ const thread = await threadOfConversation(reader, root, context);
+ if (thread?.channel !== "slack") return undefined;
+ let key: unknown; try { key = JSON.parse(thread.threadKey); } catch { return undefined; }
+ if (!Array.isArray(key) || key.length !== 5 || !key.every(v => typeof v === "string")) return undefined;
+ const [appId, teamId, channelId, timestamp, userId] = key as [string,string,string,string,string];
+ if (!/^A[A-Z0-9]+$/.test(appId) || !/^T[A-Z0-9]+$/.test(teamId) || !/^D[A-Z0-9]+$/.test(channelId) || !/^[UW][A-Z0-9]+$/.test(userId) || !/^\d+\.\d+$/.test(timestamp)) return undefined;
+ return {appId,teamId,channelId,userId};
 }
 
 /**
