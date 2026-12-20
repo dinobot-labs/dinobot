@@ -96,6 +96,15 @@ test("toolcall deltas stream into arguments before execution starts", () => {
 	expect(block?.version).toBeGreaterThan(before ?? Number.NaN);
 });
 
+test("non-final whole messages update streaming tool arguments", () => {
+	const data = createChatData();
+	reduceEvent(data, { type: "run_start", inputs: [] }, 1_000);
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "toolcall_start", contentIndex: 0, block: { type: "toolCall", id: "a1", name: "ask", arguments: { question: "" } } }] }, 1_100);
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "message", message: assistant([{ type: "toolCall", id: "a1", name: "ask", arguments: { question: "전체 메시지 갱신 질문" } }], "toolUse") }] }, 1_200);
+
+	expect(data.blocks[0]).toMatchObject({ kind: "tool", callId: "a1", name: "ask", args: { question: "전체 메시지 갱신 질문" } });
+});
+
 test("todo_write never shows as a tool block; its successful result becomes the current todo list", () => {
 	const todos = [{ id: "a", content: "read files", status: "completed" as const }, { id: "b", content: "write summary", status: "in_progress" as const }];
 	const data = feed([

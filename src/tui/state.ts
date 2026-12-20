@@ -445,7 +445,7 @@ function applyContentBlock(data: ChatData, contentIndex: number, content: Assist
 			}
 			const existing = liveBlock(data, contentIndex);
 			if (existing?.kind === "tool" && existing.callId === content.id) {
-				if (final && JSON.stringify(existing.args) !== JSON.stringify(content.arguments)) {
+				if (JSON.stringify(existing.args) !== JSON.stringify(content.arguments)) {
 					existing.args = content.arguments;
 					touch(data, existing);
 				}
