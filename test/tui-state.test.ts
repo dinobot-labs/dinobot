@@ -82,6 +82,20 @@ test("thinking deltas stream into a thinking block that closes when the answer t
 	expect(data.run?.phase).toBe("responding");
 });
 
+test("toolcall deltas stream into arguments before execution starts", () => {
+	const data = createChatData();
+	reduceEvent(data, { type: "run_start", inputs: [] }, 1_000);
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "toolcall_start", contentIndex: 0, block: { type: "toolCall", id: "a1", name: "ask", arguments: { question: "", options: [""] } } }] }, 1_100);
+	const before = data.blocks[0]?.version;
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "toolcall_delta", contentIndex: 0, path: ["question"], delta: "첫 번째 결정은 " }] }, 1_200);
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "toolcall_delta", contentIndex: 0, path: ["question"], delta: "무엇인가요?" }] }, 1_300);
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "toolcall_delta", contentIndex: 0, path: ["options", 0], delta: "첫째" }] }, 1_400);
+
+	const block = data.blocks[0];
+	expect(block).toMatchObject({ kind: "tool", callId: "a1", name: "ask", args: { question: "첫 번째 결정은 무엇인가요?", options: ["첫째"] } });
+	expect(block?.version).toBeGreaterThan(before ?? Number.NaN);
+});
+
 test("todo_write never shows as a tool block; its successful result becomes the current todo list", () => {
 	const todos = [{ id: "a", content: "read files", status: "completed" as const }, { id: "b", content: "write summary", status: "in_progress" as const }];
 	const data = feed([
