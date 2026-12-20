@@ -1,4 +1,4 @@
-import type { AssistantMessage, JsonObject, Message, ToolResultMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, JsonObject, JsonValue, Message, ToolResultMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import type { MessageChange, SnapshotEvent } from "../core/ui-contract.ts";
 import {
@@ -446,7 +446,7 @@ function applyContentBlock(data: ChatData, contentIndex: number, content: Assist
 			}
 			const existing = liveBlock(data, contentIndex);
 			if (existing?.kind === "tool" && existing.callId === content.id) {
-				if (final && JSON.stringify(existing.args) !== JSON.stringify(content.arguments)) {
+				if (JSON.stringify(existing.args) !== JSON.stringify(content.arguments)) {
 					existing.args = content.arguments;
 					touch(data, existing);
 				}
@@ -476,6 +476,32 @@ function closeThinking(data: ChatData, contentIndex: number, now: number): void 
 			touch(data, block);
 		}
 	}
+}
+
+const isJsonObject = (value: JsonValue | undefined): value is JsonObject =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
+function appendJsonString(value: JsonValue | undefined, path: readonly (string | number)[], delta: string): JsonValue {
+	if (path.length === 0) {
+		if (value !== undefined && typeof value !== "string") return value;
+		return `${value ?? ""}${delta}`;
+	}
+	const head = path[0];
+	if (head === undefined) return value ?? null;
+	const rest = path.slice(1);
+	if (typeof head === "number") {
+		const array: JsonValue[] = Array.isArray(value) ? [...value] : [];
+		array[head] = appendJsonString(array[head], rest, delta);
+		return array;
+	}
+	const object: JsonObject = isJsonObject(value) ? { ...value } : {};
+	object[head] = appendJsonString(object[head], rest, delta);
+	return object;
+}
+
+function appendedToolArguments(args: JsonObject, path: readonly (string | number)[], delta: string): JsonObject {
+	const next = appendJsonString(args, path, delta);
+	return isJsonObject(next) ? next : args;
 }
 
 export function applyMessageChanges(data: ChatData, changes: readonly MessageChange[], now: number): void {
@@ -512,8 +538,14 @@ export function applyMessageChanges(data: ChatData, changes: readonly MessageCha
 				setPhase(data, "thinking", now);
 				break;
 			}
-			case "toolcall_delta":
+			case "toolcall_delta": {
+				const block = liveBlock(data, change.contentIndex);
+				if (block?.kind === "tool") {
+					block.args = appendedToolArguments(block.args, change.path, change.delta);
+					touch(data, block);
+				}
 				break;
+			}
 		}
 	}
 }
