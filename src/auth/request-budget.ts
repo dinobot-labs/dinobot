@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { Provider } from "@earendil-works/pi-ai/models";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 
@@ -23,6 +23,17 @@ export const DEFAULT_REQUEST_BUDGET: RequestBudget = { timeoutMs: 120_000, maxRe
 
 type BudgetOptions = { signal?: AbortSignal; timeoutMs?: number; maxRetries?: number; maxRetryDelayMs?: number };
 type ModelRef = { api: string; provider: string; id: string };
+
+function isProgressEvent(event: AssistantMessageEvent): boolean {
+	switch (event.type) {
+		case "text_delta":
+		case "thinking_delta":
+		case "toolcall_delta":
+			return event.delta.length > 0;
+		default:
+			return true;
+	}
+}
 
 function failure(model: ModelRef, stopReason: "error" | "aborted", errorMessage: string): AssistantMessage {
 	return {
@@ -53,13 +64,16 @@ function watched<O extends BudgetOptions>(model: ModelRef, options: O | undefine
 		const iterator = inner[Symbol.asyncIterator]();
 		let waitMs = firstEventMs;
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		const arm = (ms: number): Promise<"stalled"> => {
+			if (timer !== undefined) clearTimeout(timer);
+			return new Promise((resolve) => {
+				timer = setTimeout(resolve, ms, "stalled");
+			});
+		};
+		let stalled = arm(waitMs);
 		try {
 			for (;;) {
-				const stalled = new Promise<"stalled">((resolve) => {
-					timer = setTimeout(resolve, waitMs, "stalled");
-				});
 				const next = await Promise.race([iterator.next(), stalled]);
-				clearTimeout(timer);
 				if (next === "stalled") {
 					// "timed out" keeps the message retryable for pi-durable's generation retry policy.
 					const message = caller?.aborted
@@ -72,7 +86,10 @@ function watched<O extends BudgetOptions>(model: ModelRef, options: O | undefine
 				}
 				if (next.done) break;
 				outer.push(next.value);
-				waitMs = budget.idleMs;
+				if (isProgressEvent(next.value)) {
+					waitMs = budget.idleMs;
+					stalled = arm(waitMs);
+				}
 			}
 			outer.end(await inner.result());
 		} finally {

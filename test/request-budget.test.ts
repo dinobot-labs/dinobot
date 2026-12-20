@@ -91,6 +91,21 @@ describe("per-request budget", () => {
 		expect((seen[0]!.signal as AbortSignal).aborted).toBe(true);
 	});
 
+	test("empty deltas are liveness noise, not response progress", async () => {
+		const steps: Step[] = [
+			{ afterMs: 0, event: { type: "start", partial: message("stop") } },
+			{ afterMs: 0, event: { type: "toolcall_start", contentIndex: 0, partial: message("stop") } },
+		];
+		for (let i = 0; i < 20; i++) steps.push({ afterMs: 20, event: { type: "toolcall_delta", contentIndex: 0, delta: "", partial: message("stop") } });
+		const { provider, seen } = scripted(steps);
+		const { types, result } = await collect(withRequestBudget(provider, budget).streamSimple(model, context));
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("no response data");
+		expect(isRetryableAssistantError(result)).toBe(true);
+		expect((seen[0]!.signal as AbortSignal).aborted).toBe(true);
+		expect(types.filter(type => type === "toolcall_delta").length).toBeLessThan(10);
+	});
+
 	test("a stream whose events keep arriving within the idle gap completes even when it outlasts it in total", async () => {
 		const steps: Step[] = [{ afterMs: 0, event: { type: "start", partial: message("stop") } }];
 		for (let i = 0; i < 6; i++) steps.push({ afterMs: 25, event: text(String(i)) });
